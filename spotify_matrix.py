@@ -12,10 +12,11 @@ import time
 import urllib.parse
 import urllib.request
 from email.message import Message
+from functools import lru_cache
 from urllib.error import HTTPError
 import webbrowser
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,19 @@ def raise_http_error(response: HttpResponse, context: str) -> None:
     raise RuntimeError(f"{context} failed with HTTP {response.status}: {body}")
 
 
+class RateLimited(RuntimeError):
+    def __init__(self, retry_after: int) -> None:
+        super().__init__(f"Spotify rate limit reached, waiting {retry_after}s")
+        self.retry_after = retry_after
+
+
+def restrict_to_owner(path: Path, mode: int) -> None:
+    """Make path private, and owned by the real user when running under sudo."""
+    os.chmod(path, mode)
+    if "SUDO_UID" in os.environ and hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.chown(path, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+
+
 class SpotifyClient:
     def __init__(
         self,
@@ -100,15 +114,17 @@ class SpotifyClient:
         redirect_uri: str,
         token_cache: Path,
         open_browser: bool,
+        auth_timeout: float,
     ) -> None:
         self.client_id = client_id
         self.client_secret = client_secret
         self.redirect_uri = redirect_uri
         self.token_cache = token_cache
         self.open_browser = open_browser
+        self.auth_timeout = auth_timeout
         self.token = self._load_token()
 
-    def get_currently_playing(self) -> dict[str, Any] | None:
+    def get_currently_playing(self, retry_auth: bool = True) -> dict[str, Any] | None:
         token = self._valid_access_token()
         response = http_request(
             "GET",
@@ -120,13 +136,12 @@ class SpotifyClient:
 
         if response.status == 204:
             return None
-        if response.status == 401:
+        if response.status == 401 and retry_auth:
             self._refresh_access_token()
-            return self.get_currently_playing()
+            return self.get_currently_playing(retry_auth=False)
         if response.status == 429:
-            retry_after = int(response.headers.get("Retry-After", "5"))
-            time.sleep(max(retry_after, 1))
-            return None
+            retry_after = response.headers.get("Retry-After", "")
+            raise RateLimited(max(int(retry_after), 1) if retry_after.isdecimal() else 5)
         if response.status != 200:
             raise_http_error(response, "Spotify currently-playing request")
 
@@ -148,21 +163,48 @@ class SpotifyClient:
         if not self.token_cache.exists():
             return None
 
-        with self.token_cache.open("r", encoding="utf-8") as token_file:
-            return json.load(token_file)
+        try:
+            restrict_to_owner(self.token_cache, 0o600)
+        except OSError as exc:
+            print(f"Could not restrict token cache permissions: {exc}", flush=True)
+
+        try:
+            token = json.loads(self.token_cache.read_text(encoding="utf-8"))
+            if not isinstance(token, dict) or "access_token" not in token:
+                raise ValueError("not a Spotify token")
+            return token
+        except ValueError as exc:
+            corrupt = self.token_cache.with_name(self.token_cache.name + ".corrupt")
+            print(f"Token cache is corrupt ({exc}), moving it to {corrupt}", flush=True)
+            os.replace(self.token_cache, corrupt)
+            return None
 
     def _save_token(self, token: dict[str, Any]) -> None:
-        self.token_cache.parent.mkdir(parents=True, exist_ok=True)
         token["expires_at"] = time.time() + int(token.get("expires_in", 3600)) - 60
 
         previous_refresh_token = self.token.get("refresh_token") if self.token else None
         if previous_refresh_token and "refresh_token" not in token:
             token["refresh_token"] = previous_refresh_token
 
-        with self.token_cache.open("w", encoding="utf-8") as token_file:
-            json.dump(token, token_file, indent=2)
-
         self.token = token
+
+        # rgbmatrix drops root after startup, so the cache may not be writable by now.
+        try:
+            if not self.token_cache.parent.exists():
+                self.token_cache.parent.mkdir(parents=True)
+                restrict_to_owner(self.token_cache.parent, 0o700)
+            temp_cache = self.token_cache.with_name(self.token_cache.name + ".tmp")
+            temp_cache.unlink(missing_ok=True)
+            # Created private, so the token is never readable by others.
+            descriptor = os.open(temp_cache, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as token_file:
+                json.dump(token, token_file, indent=2)
+                token_file.flush()
+                os.fsync(token_file.fileno())
+            restrict_to_owner(temp_cache, 0o600)
+            os.replace(temp_cache, self.token_cache)
+        except OSError as exc:
+            print(f"Could not save Spotify token, keeping it in memory: {exc}", flush=True)
 
     def _authorize(self) -> dict[str, Any]:
         state = secrets.token_urlsafe(18)
@@ -193,7 +235,7 @@ class SpotifyClient:
         if self.open_browser:
             webbrowser.open(auth_url)
 
-        code = callback.wait_for_code()
+        code = callback.wait_for_code(self.auth_timeout)
         token = self._post_token(
             {
                 "grant_type": "authorization_code",
@@ -210,12 +252,20 @@ class SpotifyClient:
             self.token = self._authorize()
             return
 
-        token = self._post_token(
-            {
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            }
-        )
+        try:
+            token = self._post_token(
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                }
+            )
+        except RuntimeError as exc:
+            if "invalid_grant" not in str(exc):
+                raise
+            print("Spotify login has expired or been revoked.", flush=True)
+            self.token = None
+            self.token = self._authorize()
+            return
         self._save_token(token)
 
     def _post_token(self, data: dict[str, str]) -> dict[str, Any]:
@@ -240,7 +290,6 @@ class LocalCallbackServer:
     def __init__(self, host: str, port: int, path: str, expected_state: str) -> None:
         self.code: str | None = None
         self.error: str | None = None
-        self.state_error: str | None = None
         self.path = path
         self.expected_state = expected_state
 
@@ -259,7 +308,6 @@ class LocalCallbackServer:
 
                 returned_state = params.get("state", [""])[0]
                 if returned_state != parent.expected_state:
-                    parent.state_error = "Spotify callback state did not match."
                     self.send_response(400)
                     self.end_headers()
                     self.wfile.write(b"State mismatch.")
@@ -280,24 +328,24 @@ class LocalCallbackServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-        self.server = HTTPServer((host, port), Handler)
+        # Threaded so an idle browser connection cannot block the callback or the timeout.
+        self.server = ThreadingHTTPServer((host, port), Handler)
 
-    def wait_for_code(self) -> str:
+    def wait_for_code(self, timeout: float) -> str:
+        deadline = time.monotonic() + timeout
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         try:
-            while not self.code and not self.error and not self.state_error:
+            while not self.code and not self.error and time.monotonic() < deadline:
                 time.sleep(0.1)
         finally:
             self.server.shutdown()
             self.server.server_close()
 
-        if self.state_error:
-            raise RuntimeError(self.state_error)
         if self.error:
             raise RuntimeError(f"Spotify authorization failed: {self.error}")
         if not self.code:
-            raise RuntimeError("Spotify authorization did not return a code.")
+            raise RuntimeError(f"Spotify authorization timed out after {timeout:g} seconds.")
         return self.code
 
 
@@ -392,53 +440,46 @@ def download_image(url: str) -> Image.Image:
     return Image.open(BytesIO(response.content)).convert("RGB")
 
 
-def render_record(art: Image.Image | None, angle: float, size: int) -> Image.Image:
-    frame = Image.new("RGBA", (size, size), (0, 0, 0, 255))
-    if art is None:
-        return frame.convert("RGB")
+def record_margin(size: int) -> int:
+    return max(2, size // 32)
 
-    margin = max(2, size // 32)
-    disc_size = size - margin * 2
-    # The album art is the record surface: rotate it first, then cut it into a circular disk.
-    art_square = ImageOps.fit(art, (disc_size, disc_size), method=Image.Resampling.LANCZOS)
-    rotated = art_square.rotate(angle, resample=Image.Resampling.BICUBIC)
 
-    disc_mask = Image.new("L", (disc_size, disc_size), 0)
-    mask_draw = ImageDraw.Draw(disc_mask)
-    mask_draw.ellipse((0, 0, disc_size - 1, disc_size - 1), fill=255)
-    frame.paste(rotated.convert("RGBA"), (margin, margin), disc_mask)
+def fit_art(art: Image.Image, size: int) -> Image.Image:
+    return ImageOps.fit(art, (size, size), method=Image.Resampling.LANCZOS)
 
-    draw = ImageDraw.Draw(frame, "RGBA")
-    outer = (margin, margin, size - margin - 1, size - margin - 1)
-    draw.ellipse(outer, outline=(6, 6, 6, 255), width=max(1, size // 32))
 
+@lru_cache(maxsize=1)
+def record_template(size: int) -> tuple[Image.Image, Image.Image]:
+    """Return the fixed rim, label and hole, and a mask of where the art shows through."""
+    margin = record_margin(size)
     center = size // 2
     label_radius = max(5, size // 11)
     hole_radius = max(2, size // 25)
-    draw.ellipse(
-        (
-            center - label_radius,
-            center - label_radius,
-            center + label_radius,
-            center + label_radius,
-        ),
-        fill=(16, 16, 16, 210),
-        outline=(220, 220, 220, 90),
-    )
-    draw.ellipse(
-        (
-            center - hole_radius,
-            center - hole_radius,
-            center + hole_radius,
-            center + hole_radius,
-        ),
-        fill=(0, 0, 0, 255),
-    )
-    return frame.convert("RGB")
+    disc = (margin, margin, size - margin - 1, size - margin - 1)
+    label = (center - label_radius, center - label_radius, center + label_radius, center + label_radius)
+    hole = (center - hole_radius, center - hole_radius, center + hole_radius, center + hole_radius)
+
+    base = Image.new("RGB", (size, size), (0, 0, 0))
+    draw = ImageDraw.Draw(base)
+    draw.ellipse(disc, outline=(6, 6, 6), width=max(1, size // 32))
+    draw.ellipse(label, fill=(16, 16, 16), outline=(220, 220, 220))
+    draw.ellipse(hole, fill=(0, 0, 0))
+
+    mask = Image.new("L", (size, size), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.ellipse(disc, fill=255)
+    draw.ellipse(disc, outline=0, width=max(1, size // 32))
+    draw.ellipse(label, fill=0, outline=0)
+    return base, mask.crop((margin, margin, size - margin, size - margin))
 
 
-def render_full_art(art: Image.Image, size: int) -> Image.Image:
-    return ImageOps.fit(art, (size, size), method=Image.Resampling.LANCZOS)
+def render_record(disc_art: Image.Image, angle: float, size: int) -> Image.Image:
+    """Spin art already fitted to the disc, so each frame is only a rotate and a paste."""
+    base, mask = record_template(size)
+    margin = record_margin(size)
+    frame = base.copy()
+    frame.paste(disc_art.rotate(angle, resample=Image.Resampling.BICUBIC), (margin, margin), mask)
+    return frame
 
 
 def render_idle(size: int) -> Image.Image:
@@ -485,6 +526,7 @@ def poll_spotify(
     last_status: str | None = None
 
     while not stop_event.is_set():
+        wait_seconds = poll_seconds
         try:
             playback = spotify.get_currently_playing()
             art = playback_art_from_response(playback)
@@ -514,10 +556,13 @@ def poll_spotify(
             if status != last_status:
                 print(f"Spotify: {status}", flush=True)
                 last_status = status
+        except RateLimited as exc:
+            print(exc, flush=True)
+            wait_seconds = max(poll_seconds, exc.retry_after)
         except Exception as exc:
             print(f"Spotify poll failed: {exc}", flush=True)
 
-        stop_event.wait(poll_seconds)
+        stop_event.wait(wait_seconds)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -540,7 +585,7 @@ def run(args: argparse.Namespace) -> None:
         )
         if not value
     ]
-    if missing:
+    if missing and not args.test_pattern:
         raise SystemExit(f"Missing required environment values: {', '.join(missing)}")
 
     spotify = SpotifyClient(
@@ -549,12 +594,23 @@ def run(args: argparse.Namespace) -> None:
         redirect_uri=redirect_uri,
         token_cache=args.token_cache,
         open_browser=not args.no_browser,
+        auth_timeout=args.auth_timeout_seconds,
     )
 
     if args.auth_only:
-        spotify.authorize()
-        print(f"Spotify token cached at {args.token_cache}")
+        try:
+            spotify.authorize()
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"Spotify login OK. Token cache: {args.token_cache}")
         return
+
+    if not args.test_pattern:
+        # Log in before the matrix drops root, so the token can be saved.
+        try:
+            spotify.authorize()
+        except Exception as exc:
+            print(f"Spotify login failed, will retry: {exc}", flush=True)
 
     display: MatrixDisplay | MockDisplay
     if args.mock_output:
@@ -590,6 +646,8 @@ def run(args: argparse.Namespace) -> None:
 
     angle = 0.0
     shown: tuple[Image.Image | None, float] | None = None
+    fitted_art: Image.Image | None = None
+    art_size = size if args.full_art else size - record_margin(size) * 2
     last_frame = time.monotonic()
 
     try:
@@ -606,14 +664,18 @@ def run(args: argparse.Namespace) -> None:
             if is_playing and current_art_image is not None and not args.full_art:
                 angle = (angle - 360.0 * (args.rpm / 60.0) * delta) % 360.0
 
-            # Redrawing an unchanged frame steals CPU from the matrix refresh thread and causes flicker.
-            if shown is None or shown[0] is not current_art_image or shown[1] != angle:
-                if current_art_image is None:
+            art_changed = shown is None or shown[0] is not current_art_image
+            if art_changed:
+                fitted_art = fit_art(current_art_image, art_size) if current_art_image else None
+
+            # The matrix keeps showing the last frame, so only draw when something changed.
+            if art_changed or shown[1] != angle:
+                if fitted_art is None:
                     image = idle
                 elif args.full_art:
-                    image = render_full_art(current_art_image, size)
+                    image = fitted_art
                 else:
-                    image = render_record(current_art_image, angle, size)
+                    image = render_record(fitted_art, angle, size)
                 display.show(image)
                 shown = (current_art_image, angle)
 
@@ -639,7 +701,7 @@ def positive_float(value: str) -> float:
 
 def render_preview_frames(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    art = demo_album_art(96)
+    art = fit_art(demo_album_art(96), 64 - record_margin(64) * 2)
     for index, angle in enumerate((0, 45, 90, 135)):
         render_record(art, angle, 64).save(directory / f"album-disk-{index:02d}.png")
 
@@ -667,6 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--token-cache", type=Path, default=Path(".cache/spotify_token.json"))
     parser.add_argument("--mock-output", type=Path, help="Write the current frame PNG instead of using RGB matrix hardware.")
     parser.add_argument("--preview-frames", type=Path, help="Render sample spinning-album-art disk frames and exit.")
+    parser.add_argument("--auth-timeout-seconds", type=positive_float, default=300.0, help="Give up waiting for the Spotify login callback after this long.")
     parser.add_argument("--auth-only", action="store_true", help="Authorize Spotify, cache the token, and exit without using the matrix.")
     parser.add_argument("--test-pattern", action="store_true", help="Show a bright moving color test pattern without using Spotify.")
     parser.add_argument("--once", action="store_true", help="Render one frame and exit.")

@@ -39,7 +39,9 @@ For a headless Pi, forward the callback port from your computer:
 ssh -L 8888:127.0.0.1:8888 pi@raspberrypi.local
 ```
 
-Then run the script on the Pi and open the printed authorization URL in your local browser.
+Then run the script on the Pi and open the printed authorization URL in your local browser. The login prompt gives up after 5 minutes; change that with `--auth-timeout-seconds`.
+
+The token cache is readable only by you. If it is ever corrupt, it is moved to `spotify_token.json.corrupt` and you are asked to log in again.
 
 ## Run
 
