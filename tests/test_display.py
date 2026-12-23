@@ -1,4 +1,4 @@
-"""Self-check for the idle screen and album transitions. Run: python test_display.py"""
+"""Self-check for the idle screen and album transitions. Run from the project folder: python -m tests.test_display"""
 import _thread
 import os
 import time

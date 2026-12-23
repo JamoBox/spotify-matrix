@@ -1,4 +1,4 @@
-"""Self-check for Spotify auth recovery. Run: python test_auth.py"""
+"""Self-check for Spotify auth recovery. Run from the project folder: python -m tests.test_auth"""
 import json
 import os
 import socket
@@ -82,6 +82,17 @@ def main():
             raise AssertionError("expected a failure")
         except RuntimeError:
             assert len(calls) == 3
+
+        # Every problem is explained without raw server replies.
+        for error, words in (
+            (sm.RateLimited(7200), "about 120 minutes"),
+            (urllib.error.URLError("no route"), "internet connection"),
+            (RuntimeError('HTTP 403: {"x"}'), "Premium"),
+            (RuntimeError('HTTP 400: {"error":"invalid_client"}'), "Client ID"),
+            (RuntimeError("HTTP 503: {}"), "having problems"),
+            (ValueError("{odd}"), "Something went wrong"),
+        ):
+            assert words in sm.explain_problem(error) and "{" not in sm.explain_problem(error), error
 
         # A rate limit keeps the current art and waits as long as Spotify asks.
         limited = reply(429, {})

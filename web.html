@@ -59,8 +59,10 @@
   .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
   ol { margin: 0 0 20px; padding-left: 22px; }
   li { margin-bottom: 6px; }
-  code { font-size: .9em; background: var(--field); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; overflow-wrap: anywhere; }
+  code { user-select: all; font-size: .9em; background: var(--field); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; overflow-wrap: anywhere; }
   main a:not(.button) { color: var(--accent); }
+  summary { cursor: pointer; font-size: 1.05rem; font-weight: 600; }
+  details[open] summary { margin-bottom: 16px; }
   .problem { color: var(--bad); overflow-wrap: anywhere; }
   #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding: 12px 18px; border-radius: 8px; background: var(--ink); color: var(--bg); overflow-wrap: anywhere; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
@@ -85,13 +87,13 @@
       </div>
 
       <form id="keys" hidden>
-        <p>First, create a free app in your Spotify account. You need Spotify Premium.</p>
+        <p>First, tell Spotify about your display by creating an “app”. You only do this once, and you need Spotify Premium.</p>
         <ol>
           <li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify dashboard</a>, log in and choose <b>Create app</b>.</li>
-          <li>Type any name and description.</li>
-          <li>For the Redirect URI, enter <code>http://127.0.0.1:8888/callback</code></li>
+          <li>Type any name and description, such as “My display”.</li>
+          <li>For the Redirect URI, copy this exactly: <code>http://127.0.0.1:8888/callback</code></li>
           <li>If it asks which API you will use, tick <b>Web API</b>. Agree to the terms and save.</li>
-          <li>Open the app's <b>Settings</b> and copy its two keys here.</li>
+          <li>Open the app's <b>Settings</b>. Copy the Client ID, then choose <b>View client secret</b> and copy that too.</li>
         </ol>
         <label class="name" for="id">Client ID</label>
         <input id="id" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
@@ -104,7 +106,7 @@
         <ol>
           <li>Log in to Spotify in the new tab and choose <b>Agree</b>.
             <p style="margin:8px 0"><a class="button main" href="/login" target="_blank" rel="noopener">Log in to Spotify</a></p></li>
-          <li>The tab will then say it <b>can't open the page</b>. That's expected.</li>
+          <li>The tab will then say it <b>can't open the page</b>. That's meant to happen.</li>
           <li>Copy the whole address from that tab's address bar. It starts with <code>http://127.0.0.1</code></li>
           <li>Paste it here:</li>
         </ol>
@@ -125,25 +127,33 @@
         <label><input type="radio" name="TRANSITION" value="slide"><span>Slide</span></label>
         <label><input type="radio" name="TRANSITION" value="wipe"><span>Wipe</span></label>
         <label><input type="radio" name="TRANSITION" value="dissolve"><span>Dissolve</span></label>
-        <label><input type="radio" name="TRANSITION" value="none"><span>Switch straight away</span></label>
+        <label><input type="radio" name="TRANSITION" value="none"><span>No animation</span></label>
       </div></fieldset>
       <div class="row"><label class="name" for="BRIGHTNESS">Brightness</label><output id="brightness-value" for="BRIGHTNESS"></output></div>
       <input id="BRIGHTNESS" type="range" min="1" max="100">
     </section>
 
-    <section>
-      <h2>Panel</h2>
+    <section><details id="panel-setup">
+      <summary>Panel setup</summary>
+      <p class="soft">You only need this if the picture looks wrong.</p>
       <label class="name" for="BOARD">How it is connected</label>
       <select id="BOARD">
         <option value="adafruit-hat">Adafruit RGB Matrix HAT or Bonnet</option>
-        <option value="adafruit-hat-pwm">The same, with a wire from GPIO4 to GPIO18</option>
-        <option value="regular">Wired straight to the Pi's pins</option>
+        <option value="adafruit-hat-pwm">The same, with a wire soldered from GPIO4 to GPIO18</option>
+        <option value="regular">Wired straight to the Pi's pins, with no HAT</option>
       </select>
       <label class="name" for="SLOWDOWN">Signal delay</label>
       <select id="SLOWDOWN"></select>
-      <p class="soft">Use a higher number if the picture is garbled, or a lower one if it flickers.</p>
+      <p class="soft">Try a higher number if the picture is garbled, or a lower one if it flickers.</p>
       <p id="restart-note" hidden></p>
       <div class="buttons"><button id="restart" class="main" hidden>Restart to use these</button><button id="test">Show test stripes</button></div>
+    </details></section>
+
+    <section>
+      <h2>Looking after it</h2>
+      <p>Version: <span id="version"></span></p>
+      <div class="buttons"><button id="update">Update to the latest version</button></div>
+      <p class="soft" style="margin:16px 0 0">Before you unplug the Pi, shut it down safely: run <code>./start.sh</code> on it and choose “Shut down the Pi safely”. To make the panel dark, just turn off Display on this page.</p>
     </section>
   </div>
 </main>
@@ -151,7 +161,7 @@
 
 <script>
   const $ = id => document.getElementById(id);
-  let editingKeys = false, loggingIn = false, sending = 0, offline = false, toastTimer;
+  let version = '', editingKeys = false, loggingIn = false, sending = 0, offline = false, toastTimer;
 
   function toast(text) {
     $('toast').textContent = text;
@@ -169,19 +179,23 @@
       sending--;
       $('toast').hidden = true;
       show(data);
+      if (data.message) toast(data.message);
       return true;
     } catch (error) {
       sending--;
-      toast(error instanceof TypeError ? "Can't reach the display. Is the Pi on?" : error.message);
+      toast(error instanceof TypeError ? "Can't reach the display. Is the Pi turned on?" : error.message);
       refresh();
       return false;
     }
   }
 
   function show(status) {
+    if (version && status.version !== version) location.reload(); // The display was updated.
+    version = status.version;
+    $('version').textContent = version;
     const s = status.settings;
     const on = s.POWER === 'on';
-    $('title').textContent = !on ? 'Display is off' : status.title || (status.connected ? 'Nothing playing' : 'Spotify is not connected');
+    $('title').textContent = !on ? 'Display is off' : status.title || (status.connected ? 'Nothing is playing' : 'Connect Spotify to get started');
     $('artist').textContent = !on || !status.title ? '' : status.artist + (status.playing ? '' : ' (paused)');
     $('power').checked = on;
     for (const name of ['STYLE', 'TRANSITION'])
@@ -201,6 +215,7 @@
     $('problem').hidden = !status.problem;
     $('problem').textContent = status.problem;
 
+    if (status.restart_needed) $('panel-setup').open = true;
     $('restart').hidden = !(status.restart_needed && status.can_restart);
     $('restart-note').hidden = !status.restart_needed;
     $('restart-note').textContent = status.can_restart ? 'The display has to restart to use these.' : 'These will be used the next time the display starts.';
@@ -232,7 +247,14 @@
   $('BOARD').onchange = event => send('/api/settings', {BOARD: event.target.value});
   $('SLOWDOWN').onchange = event => send('/api/settings', {SLOWDOWN: Number(event.target.value)});
   $('test').onclick = () => send('/api/test');
-  $('restart').onclick = async () => { if (await send('/api/restart')) toast('Restarting. This takes about 10 seconds.'); };
+  $('restart').onclick = () => send('/api/restart');
+  $('update').onclick = async event => {
+    event.target.disabled = true;
+    event.target.textContent = 'Updating… this can take a few minutes';
+    await send('/api/update');
+    event.target.disabled = false;
+    event.target.textContent = 'Update to the latest version';
+  };
   $('relogin').onclick = () => { loggingIn = true; refresh(); };
   $('cancel-login').onclick = () => { loggingIn = false; refresh(); };
   $('cancel-keys').onclick = () => { editingKeys = false; refresh(); };
@@ -251,7 +273,6 @@
     if (await send('/api/login', {address: $('address').value})) {
       $('login').reset();
       loggingIn = false;
-      toast('Spotify is connected.');
       refresh();
     }
   };

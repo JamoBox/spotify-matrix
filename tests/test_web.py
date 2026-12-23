@@ -1,6 +1,7 @@
-"""Self-check for the control page's server. Run: python test_web.py"""
+"""Self-check for the control page's server. Run from the project folder: python -m tests.test_web"""
 import http.client
 import json
+import subprocess
 import tempfile
 import threading
 import urllib.parse
@@ -44,6 +45,11 @@ def main():
             data = response.read()
             connection.close()
             return response.status, data, response.headers
+
+        # Stand in for git and start.sh.
+        output = ["2026-01-01 (abc)", 0]
+        control.run = lambda *command: subprocess.CompletedProcess(command, output[1], output[0])
+        assert json.loads(ask("GET", "/api/status")[1])["version"] == "2026-01-01 (abc)"
 
         # The page and preview load, but only under a local name.
         assert b"<title>Spotify Matrix" in ask("GET", "/")[1]
@@ -102,6 +108,19 @@ def main():
         assert ask("POST", "/api/restart")[0] == 400 and not stop.is_set()
         control.can_restart = True
         assert ask("POST", "/api/restart")[0] == 200 and stop.is_set()
+
+        # Updating reports the last line, and only restarts when something changed.
+        for text, code, status, restarts in (
+            ("You already have the latest version.\n", 0, 200, False),
+            ("fatal: technical\nThe update could not be downloaded.\n", 1, 502, False),
+            ("noise\nUpdated to the latest version.\n", 0, 200, True),
+        ):
+            stop.clear()
+            output[:] = [text, code]
+            reply_status, body, _ = ask("POST", "/api/update")
+            message = json.loads(body).get("message") or json.loads(body)["error"]
+            assert reply_status == status and message.startswith(text.strip().splitlines()[-1])
+            assert stop.is_set() is restarts
         server.shutdown()
         server.server_close()
     print("web checks passed")

@@ -1,4 +1,4 @@
-"""Web page for controlling the display from any device on the local network."""
+"""Control page for managing the display from any device on the local network."""
 from __future__ import annotations
 
 import ipaddress
@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import socket
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -45,9 +46,39 @@ class Control:
         self.write_private = write_private
         self.folder = folder
         self.lock = threading.Lock()
+        self.update_lock = threading.Lock()
         self.running_board = (args.hardware_mapping, args.gpio_slowdown)
         # systemd sets this, and starts the display again after it stops.
         self.can_restart = "INVOCATION_ID" in os.environ
+        self.version = ""
+
+    def run(self, *command: str) -> subprocess.CompletedProcess[str]:
+        # The service starts as root, so HOME may be a folder we can no longer read.
+        env = {**os.environ, "HOME": str(self.folder), "GIT_TERMINAL_PROMPT": "0"}
+        return subprocess.run(
+            command, cwd=self.folder, env=env, text=True, timeout=900,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+
+    def update(self) -> str:
+        if not self.can_restart:
+            raise ValueError("Run ./start.sh on the Pi and choose Update to the latest version.")
+        if not self.update_lock.acquire(blocking=False):
+            raise ValueError("An update is already running. Give it a few minutes.")
+        try:
+            result = self.run("bash", "start.sh", "--update")
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("The update took too long. Check the Pi's internet connection and try again.") from None
+        finally:
+            self.update_lock.release()
+        print(f"Update: {result.stdout.strip()}", flush=True)
+        message = (result.stdout.strip().splitlines() or ["The update did not work."])[-1]
+        if result.returncode:
+            raise RuntimeError(message)
+        if message.startswith("Updated"):
+            self.stop_event.set()
+            message += " Restarting the display, which takes about 20 seconds."
+        return message
 
     def settings(self) -> dict[str, Any]:
         return {
@@ -61,7 +92,14 @@ class Control:
 
     def status(self) -> dict[str, Any]:
         state = self.state
+        if not self.version:
+            try:
+                result = self.run("git", "log", "-1", "--format=%cs (%h)")
+                self.version = result.stdout.strip() if result.returncode == 0 else "unknown"
+            except OSError:
+                self.version = "unknown"
         return {
+            "version": self.version,
             "settings": self.settings(),
             "title": state.title,
             "artist": state.artist,
@@ -78,7 +116,7 @@ class Control:
         for name, value in changes.items():
             low, high = RANGES.get(name, (1, 0))
             if not (value in CHOICES.get(name, ()) or (type(value) is int and low <= value <= high)):
-                raise ValueError(f"{name} cannot be set to that.")
+                raise ValueError(f"{name.capitalize()} can't be set to that.")
 
         with self.lock:
             new = {**self.settings(), **changes}
@@ -107,7 +145,8 @@ class Control:
         self.write_private(env, "\n".join(lines) + "\n")
         self.spotify.set_keys(*keys)
 
-    def post(self, path: str, body: dict[str, Any]) -> None:
+    def post(self, path: str, body: dict[str, Any]) -> str:
+        """Do what the page asked, and return a message to show, if any."""
         if path == "/api/settings":
             self.change_settings(body)
         elif path == "/api/keys":
@@ -115,14 +154,19 @@ class Control:
         elif path == "/api/login":
             self.spotify.finish_login(str(body.get("address", "")))
             self.state.problem = ""
+            return "Spotify is connected. Play something!"
         elif path == "/api/test":
             self.state.test_until = time.monotonic() + 10
         elif path == "/api/restart":
             if not self.can_restart:
-                raise ValueError("Stop the display and start it again by hand to use the new settings.")
+                raise ValueError("Stop the display and start it again to use the new settings.")
             self.stop_event.set()
+            return "Restarting the display, which takes about 20 seconds."
+        elif path == "/api/update":
+            return self.update()
         else:
             raise LookupError(path)
+        return ""
 
     def frame_png(self) -> bytes:
         output = BytesIO()
@@ -169,7 +213,7 @@ def make_handler(control: Control) -> type[BaseHTTPRequestHandler]:
             client = ipaddress.ip_address(self.client_address[0])
             if client.is_private and is_local_name(self.headers.get("Host", "")):
                 return True
-            self.fail(403, "This page is only available on the local network.")
+            self.fail(403, f"This page only works on your own network. Try http://{socket.gethostname()}.local")
             return False
 
         def do_GET(self) -> None:
@@ -204,14 +248,14 @@ def make_handler(control: Control) -> type[BaseHTTPRequestHandler]:
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ValueError("That request was not understood.")
-                control.post(self.path, body)
-                self.reply(200, json.dumps(control.status()).encode())
+                message = control.post(self.path, body)
+                self.reply(200, json.dumps({**control.status(), "message": message}).encode())
             except LookupError:
                 self.fail(404, "Not found.")
             except ValueError as exc:
                 self.fail(400, str(exc))
             except OSError as exc:
-                print(f"Web page request failed: {exc}", flush=True)
+                print(f"Control page request failed: {exc}", flush=True)
                 self.fail(500, f"The Pi could not do that: {exc.strerror or exc}")
             except RuntimeError as exc:
                 self.fail(502, str(exc))
@@ -228,9 +272,9 @@ def bind(port: int, control: Control) -> ThreadingHTTPServer | None:
         try:
             server = ThreadingHTTPServer(("0.0.0.0", candidate), make_handler(control))
         except OSError as exc:
-            print(f"Web page cannot use port {candidate}: {exc}", flush=True)
+            print(f"Control page cannot use port {candidate}: {exc}", flush=True)
             continue
         suffix = "" if server.server_port == 80 else f":{server.server_port}"
-        print(f"Web page: http://{socket.gethostname().split('.')[0]}.local{suffix}", flush=True)
+        print(f"Control page: http://{socket.gethostname().split('.')[0]}.local{suffix}", flush=True)
         return server
     return None

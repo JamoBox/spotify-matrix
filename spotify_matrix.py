@@ -107,6 +107,25 @@ class RateLimited(RuntimeError):
         self.retry_after = retry_after
 
 
+def explain_problem(exc: Exception) -> str:
+    """Say what went wrong and what to do about it, for the control page."""
+    text = str(exc)
+    if isinstance(exc, RateLimited):
+        minutes = -(-exc.retry_after // 60)
+        return f"Spotify is limiting how often we can ask it. Trying again in about {minutes} minute{'s' if minutes > 1 else ''}."
+    if isinstance(exc, OSError):
+        return "Can't reach Spotify. Check the Pi's internet connection."
+    if "invalid_client" in text:
+        return "Spotify did not accept the Client ID and Client Secret. Choose Change app keys and enter them again."
+    if "invalid_grant" in text:
+        return "That login has already been used or has run out. Choose Log in to Spotify again."
+    if "HTTP 403" in text:
+        return "Spotify refused. Log in with the same account that created the app, and check that it has Spotify Premium."
+    if "HTTP 5" in text:
+        return "Spotify is having problems. Trying again."
+    return "Something went wrong while talking to Spotify. Trying again."
+
+
 class LoginRequired(RuntimeError):
     pass
 
@@ -119,11 +138,11 @@ def callback_code(query: str, expected_state: str | None) -> str:
     """Return the login code from Spotify's callback address, if it belongs to this login attempt."""
     params = urllib.parse.parse_qs(query)
     if not expected_state or params.get("state", [""])[0] != expected_state:
-        raise ValueError("This is not from the current login attempt.")
+        raise ValueError("That address isn't from your latest login. Log in to Spotify again, then copy the new address.")
     if "error" in params:
-        raise LoginDenied(f"Spotify login was not completed: {params['error'][0]}")
+        raise LoginDenied("Spotify says the login was cancelled. Try again and choose Agree.")
     if "code" not in params:
-        raise ValueError("The login code is missing.")
+        raise ValueError("That address is too early. Finish logging in, wait until the page can't be opened, then copy the address.")
     return params["code"][0]
 
 
@@ -175,7 +194,7 @@ class SpotifyClient:
         self.auth_timeout = auth_timeout
         self.web_login = web_login
         self.login_state: str | None = None
-        # The web page can log in while the display is asking what is playing.
+        # The control page can log in while the display is asking what is playing.
         self.lock = threading.RLock()
         self.token = self._load_token()
 
@@ -195,12 +214,9 @@ class SpotifyClient:
         with self.lock:
             try:
                 self._exchange_code(code)
-            except RuntimeError as exc:
-                if "invalid_client" in str(exc):
-                    raise RuntimeError("Spotify did not accept the Client ID and Secret. Check them and try again.") from exc
-                if "invalid_grant" in str(exc):
-                    raise RuntimeError("That login has already been used or has expired. Log in to Spotify again.") from exc
-                raise
+            except (RuntimeError, OSError) as exc:
+                print(f"Spotify login failed: {exc}", flush=True)
+                raise RuntimeError(explain_problem(exc)) from exc
         self.login_state = None
 
     def _auth_url(self, state: str) -> str:
@@ -305,7 +321,7 @@ class SpotifyClient:
 
     def _authorize(self) -> dict[str, Any]:
         if self.web_login:
-            raise LoginRequired("Spotify is not connected. Use the web page to log in.")
+            raise LoginRequired("Spotify is not connected. Use the control page to log in.")
 
         state = secrets.token_urlsafe(18)
         parsed_redirect = urllib.parse.urlparse(self.redirect_uri)
@@ -413,7 +429,7 @@ class LocalCallbackServer:
         if pasted:
             status, message = self.accept(urllib.parse.urlparse(pasted).query)
             if status != 200:
-                print(f"{message} Copy the whole address, starting with http://127.0.0.1", flush=True)
+                print(message, flush=True)
 
     def wait_for_code(self, timeout: float) -> str:
         deadline = time.monotonic() + timeout
@@ -543,11 +559,10 @@ def playback_art_from_response(playback: dict[str, Any] | None) -> PlaybackArt |
 
 
 def download_image(url: str) -> Image.Image:
-    import requests
-
-    response = requests.get(url, timeout=15)
-    response.raise_for_status()
-    return Image.open(BytesIO(response.content)).convert("RGB")
+    response = http_request("GET", url, timeout=15)
+    if response.status != 200:
+        raise_http_error(response, "Album art download")
+    return Image.open(BytesIO(response.body)).convert("RGB")
 
 
 def record_margin(size: int) -> int:
@@ -713,17 +728,20 @@ def poll_spotify(
             if status != last_status:
                 print(f"Spotify: {status}", flush=True)
                 last_status = status
-        except LoginRequired as exc:
-            if last_status != str(exc):
-                print(exc, flush=True)
-                last_status = str(exc)
-        except RateLimited as exc:
-            state.problem = str(exc)
-            print(exc, flush=True)
-            wait_seconds = max(poll_seconds, exc.retry_after)
         except Exception as exc:
-            state.problem = f"Could not ask Spotify what is playing: {exc}"[:300]
-            print(f"Spotify poll failed: {exc}", flush=True)
+            if isinstance(exc, LoginRequired):
+                with state_lock:
+                    state.image_url = state.image = None
+                    state.is_playing = False
+                    state.title = state.artist = ""
+            else:
+                state.problem = explain_problem(exc)
+            if isinstance(exc, RateLimited):
+                wait_seconds = max(poll_seconds, exc.retry_after)
+            # Only log changes, so a long outage does not fill the log.
+            if last_status != str(exc):
+                print(f"Spotify: {exc}", flush=True)
+                last_status = str(exc)
 
         stop_event.wait(wait_seconds)
 
@@ -782,7 +800,7 @@ def run(args: argparse.Namespace) -> None:
         try:
             spotify.authorize()
         except LoginRequired:
-            pass  # The web page asks for it.
+            pass  # The control page asks for it.
         except Exception as exc:
             print(f"Spotify login failed, will retry: {exc}", flush=True)
 
@@ -836,7 +854,7 @@ def run(args: argparse.Namespace) -> None:
         last_image = playback_state.last_frame = image
 
     try:
-        # The web page can change args and playback_state at any time.
+        # The control page can change args and playback_state at any time.
         while not stop_event.is_set():
             frame_start = time.monotonic()
             with playback_lock:
@@ -890,9 +908,6 @@ def run(args: argparse.Namespace) -> None:
                         transition_from = None
                 show(image)
 
-            if args.once:
-                break
-
             sleep_for = max(0.0, (1.0 / args.fps) - (time.monotonic() - frame_start))
             time.sleep(sleep_for)
     except KeyboardInterrupt:
@@ -944,10 +959,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preview-frames", type=Path, help="Render sample spinning-album-art disk frames and exit.")
     parser.add_argument("--auth-timeout-seconds", type=positive_float, default=300.0, help="Give up waiting for the Spotify login callback after this long.")
     parser.add_argument("--web-port", type=int, default=0, help="Serve a control page on this port, for example 80.")
-    parser.add_argument("--display-off", action="store_true", help="Start with the display dark, to be turned on from the web page.")
+    parser.add_argument("--display-off", action="store_true", help="Start with the panel dark, to be turned on from the control page.")
     parser.add_argument("--auth-only", action="store_true", help="Authorize Spotify, cache the token, and exit without using the matrix.")
     parser.add_argument("--test-pattern", action="store_true", help="Show a bright moving color test pattern without using Spotify.")
-    parser.add_argument("--once", action="store_true", help="Render one frame and exit.")
     parser.add_argument("--no-browser", action="store_true", help="Print the Spotify auth URL without trying to open a browser.")
     return parser
 
