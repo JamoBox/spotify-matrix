@@ -65,6 +65,8 @@ sudo -E .venv/bin/python spotify_matrix.py \
   --brightness 65
 ```
 
+To fill the whole display with static album art instead of a spinning disk, add `--full-art` to the command.
+
 For a non-Pi test that writes one PNG frame instead of using matrix hardware:
 
 ```bash

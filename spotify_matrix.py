@@ -437,6 +437,10 @@ def render_record(art: Image.Image | None, angle: float, size: int) -> Image.Ima
     return frame.convert("RGB")
 
 
+def render_full_art(art: Image.Image, size: int) -> Image.Image:
+    return ImageOps.fit(art, (size, size), method=Image.Resampling.LANCZOS)
+
+
 def render_idle(size: int) -> Image.Image:
     frame = Image.new("RGB", (size, size), (0, 0, 0))
     draw = ImageDraw.Draw(frame)
@@ -601,7 +605,12 @@ def run(args: argparse.Namespace) -> None:
             if is_playing and current_art_image is not None:
                 angle = (angle - 360.0 * (args.rpm / 60.0) * delta) % 360.0
 
-            image = render_record(current_art_image, angle, size) if current_art_image else idle
+            if current_art_image is None:
+                image = idle
+            elif args.full_art:
+                image = render_full_art(current_art_image, size)
+            else:
+                image = render_record(current_art_image, angle, size)
             display.show(image)
 
             if args.once:
@@ -650,6 +659,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--poll-seconds", type=positive_float, default=2.0)
     parser.add_argument("--fps", type=positive_float, default=20.0)
     parser.add_argument("--rpm", type=positive_float, default=20.0)
+    parser.add_argument("--full-art", action="store_true", help="Fill the display with static album art instead of a spinning disk.")
     parser.add_argument("--token-cache", type=Path, default=Path(".cache/spotify_token.json"))
     parser.add_argument("--mock-output", type=Path, help="Write the current frame PNG instead of using RGB matrix hardware.")
     parser.add_argument("--preview-frames", type=Path, help="Render sample spinning-album-art disk frames and exit.")
