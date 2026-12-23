@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Spotify Matrix</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f3f4f1; --card: #fff; --ink: #171a18; --soft: #5b635e; --line: #dde1dc;
+    --field: #f3f4f1; --accent: #127a3b; --on-accent: #fff; --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101312; --card: #1a1e1c; --ink: #eef1ee; --soft: #a2aba5; --line: #2d3330;
+      --field: #101312; --accent: #1ed760; --on-accent: #06210f; --bad: #ff8a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 940px; margin: 0 auto; padding: 24px 16px 72px; display: grid; gap: 24px; }
+  @media (min-width: 800px) {
+    main { grid-template-columns: 352px 1fr; align-items: start; padding-top: 48px; gap: 40px; }
+    .now { position: sticky; top: 48px; }
+  }
+  h1 { font-size: 1.35rem; line-height: 1.25; margin: 0; overflow-wrap: anywhere; }
+  h2 { font-size: 1.05rem; margin: 0 0 16px; }
+  p { margin: 0 0 12px; }
+  .soft { color: var(--soft); }
+  .panel { width: 352px; max-width: 100%; aspect-ratio: 1; padding: 16px; margin: 0 auto 20px; background: #000; border-radius: 12px; }
+  .panel img {
+    display: block; width: 100%; height: 100%; image-rendering: pixelated; --leds: 64;
+    -webkit-mask: radial-gradient(circle, #000 58%, transparent 66%) 0 0 / calc(100% / var(--leds)) calc(100% / var(--leds));
+    mask: radial-gradient(circle, #000 58%, transparent 66%) 0 0 / calc(100% / var(--leds)) calc(100% / var(--leds));
+  }
+  .power { display: flex; justify-content: space-between; align-items: center; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); font-weight: 600; }
+  .sections { display: grid; gap: 16px; min-width: 0; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; min-width: 0; }
+  fieldset { border: 0; margin: 0 0 20px; padding: 0; min-width: 0; }
+  legend, label.name { display: block; padding: 0; margin-bottom: 8px; font-weight: 600; }
+  .options { display: flex; flex-wrap: wrap; gap: 8px; }
+  .options label { cursor: pointer; }
+  .options input { position: absolute; opacity: 0; }
+  .options span { display: block; padding: 9px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); }
+  .options input:checked + span { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  input:focus-visible + span, :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  input[type=range] { width: 100%; height: 32px; margin: 0; accent-color: var(--accent); }
+  .row { display: flex; justify-content: space-between; }
+  input[type=text], select { width: 100%; min-height: 44px; padding: 10px 12px; font: inherit; color: inherit; background: var(--field); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 16px; }
+  .switch { appearance: none; width: 56px; height: 32px; margin: 0; border-radius: 16px; background: var(--soft); position: relative; cursor: pointer; transition: background .15s; }
+  .switch::after { content: ""; position: absolute; top: 4px; left: 4px; width: 24px; height: 24px; border-radius: 50%; background: #fff; transition: transform .15s; }
+  .switch:checked { background: var(--accent); }
+  .switch:checked::after { transform: translateX(24px); }
+  button, .button { display: inline-block; min-height: 44px; padding: 10px 18px; font: inherit; font-weight: 600; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; text-decoration: none; }
+  .main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  ol { margin: 0 0 20px; padding-left: 22px; }
+  li { margin-bottom: 6px; }
+  code { font-size: .9em; background: var(--field); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; overflow-wrap: anywhere; }
+  main a:not(.button) { color: var(--accent); }
+  .problem { color: var(--bad); overflow-wrap: anywhere; }
+  #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding: 12px 18px; border-radius: 8px; background: var(--ink); color: var(--bg); overflow-wrap: anywhere; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<main>
+  <div class="now">
+    <div class="panel"><img id="frame" alt="What the panel is showing now"></div>
+    <h1 id="title">Connecting…</h1>
+    <div id="artist" class="soft"></div>
+    <label class="power">Display <input id="power" class="switch" type="checkbox" role="switch"></label>
+  </div>
+
+  <div class="sections">
+    <section id="spotify">
+      <h2>Spotify</h2>
+      <div id="connected" hidden>
+        <p>Your Spotify account is connected.</p>
+        <p id="problem" class="problem" hidden></p>
+        <div class="buttons"><button id="relogin">Log in again</button><button class="edit-keys">Change app keys</button></div>
+      </div>
+
+      <form id="keys" hidden>
+        <p>First, create a free app in your Spotify account. You need Spotify Premium.</p>
+        <ol>
+          <li>Open the <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify dashboard</a>, log in and choose <b>Create app</b>.</li>
+          <li>Type any name and description.</li>
+          <li>For the Redirect URI, enter <code>http://127.0.0.1:8888/callback</code></li>
+          <li>If it asks which API you will use, tick <b>Web API</b>. Agree to the terms and save.</li>
+          <li>Open the app's <b>Settings</b> and copy its two keys here.</li>
+        </ol>
+        <label class="name" for="id">Client ID</label>
+        <input id="id" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <label class="name" for="secret">Client Secret</label>
+        <input id="secret" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <div class="buttons"><button class="main">Save keys</button><button type="button" id="cancel-keys">Cancel</button></div>
+      </form>
+
+      <form id="login" hidden>
+        <ol>
+          <li>Log in to Spotify in the new tab and choose <b>Agree</b>.
+            <p style="margin:8px 0"><a class="button main" href="/login" target="_blank" rel="noopener">Log in to Spotify</a></p></li>
+          <li>The tab will then say it <b>can't open the page</b>. That's expected.</li>
+          <li>Copy the whole address from that tab's address bar. It starts with <code>http://127.0.0.1</code></li>
+          <li>Paste it here:</li>
+        </ol>
+        <label class="name" for="address">Address from the other tab</label>
+        <input id="address" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+        <div class="buttons"><button class="main">Connect</button><button type="button" class="edit-keys">Change app keys</button><button type="button" id="cancel-login">Cancel</button></div>
+      </form>
+    </section>
+
+    <section>
+      <h2>Look</h2>
+      <fieldset id="STYLE"><legend>Album art</legend><div class="options">
+        <label><input type="radio" name="STYLE" value="full"><span>Fill the panel</span></label>
+        <label><input type="radio" name="STYLE" value="disc"><span>Spinning record</span></label>
+      </div></fieldset>
+      <fieldset id="TRANSITION"><legend>When the album changes</legend><div class="options">
+        <label><input type="radio" name="TRANSITION" value="fade"><span>Fade</span></label>
+        <label><input type="radio" name="TRANSITION" value="slide"><span>Slide</span></label>
+        <label><input type="radio" name="TRANSITION" value="wipe"><span>Wipe</span></label>
+        <label><input type="radio" name="TRANSITION" value="dissolve"><span>Dissolve</span></label>
+        <label><input type="radio" name="TRANSITION" value="none"><span>Switch straight away</span></label>
+      </div></fieldset>
+      <div class="row"><label class="name" for="BRIGHTNESS">Brightness</label><output id="brightness-value" for="BRIGHTNESS"></output></div>
+      <input id="BRIGHTNESS" type="range" min="1" max="100">
+    </section>
+
+    <section>
+      <h2>Panel</h2>
+      <label class="name" for="BOARD">How it is connected</label>
+      <select id="BOARD">
+        <option value="adafruit-hat">Adafruit RGB Matrix HAT or Bonnet</option>
+        <option value="adafruit-hat-pwm">The same, with a wire from GPIO4 to GPIO18</option>
+        <option value="regular">Wired straight to the Pi's pins</option>
+      </select>
+      <label class="name" for="SLOWDOWN">Signal delay</label>
+      <select id="SLOWDOWN"></select>
+      <p class="soft">Use a higher number if the picture is garbled, or a lower one if it flickers.</p>
+      <p id="restart-note" hidden></p>
+      <div class="buttons"><button id="restart" class="main" hidden>Restart to use these</button><button id="test">Show test stripes</button></div>
+    </section>
+  </div>
+</main>
+<div id="toast" role="status" hidden></div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  let editingKeys = false, loggingIn = false, sending = 0, offline = false, toastTimer;
+
+  function toast(text) {
+    $('toast').textContent = text;
+    $('toast').hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { $('toast').hidden = true; }, 6000);
+  }
+
+  async function send(path, body = {}) {
+    sending++;
+    try {
+      const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error);
+      sending--;
+      $('toast').hidden = true;
+      show(data);
+      return true;
+    } catch (error) {
+      sending--;
+      toast(error instanceof TypeError ? "Can't reach the display. Is the Pi on?" : error.message);
+      refresh();
+      return false;
+    }
+  }
+
+  function show(status) {
+    const s = status.settings;
+    const on = s.POWER === 'on';
+    $('title').textContent = !on ? 'Display is off' : status.title || (status.connected ? 'Nothing playing' : 'Spotify is not connected');
+    $('artist').textContent = !on || !status.title ? '' : status.artist + (status.playing ? '' : ' (paused)');
+    $('power').checked = on;
+    for (const name of ['STYLE', 'TRANSITION'])
+      for (const input of document.getElementsByName(name)) input.checked = input.value === s[name];
+    if (document.activeElement !== $('BRIGHTNESS') || !$('BRIGHTNESS').matches(':active')) $('BRIGHTNESS').value = s.BRIGHTNESS;
+    $('brightness-value').textContent = $('BRIGHTNESS').value + '%';
+    $('BOARD').value = s.BOARD;
+    $('SLOWDOWN').value = s.SLOWDOWN;
+
+    const needKeys = editingKeys || !status.has_keys;
+    const needLogin = !needKeys && (loggingIn || !status.connected);
+    $('keys').hidden = !needKeys;
+    $('login').hidden = !needLogin;
+    $('connected').hidden = needKeys || needLogin;
+    $('cancel-keys').hidden = !status.has_keys;
+    $('cancel-login').hidden = !status.connected;
+    $('problem').hidden = !status.problem;
+    $('problem').textContent = status.problem;
+
+    $('restart').hidden = !(status.restart_needed && status.can_restart);
+    $('restart-note').hidden = !status.restart_needed;
+    $('restart-note').textContent = status.can_restart ? 'The display has to restart to use these.' : 'These will be used the next time the display starts.';
+    $('test').disabled = status.testing;
+    $('test').textContent = status.testing ? 'Showing test stripes…' : 'Show test stripes';
+  }
+
+  async function refresh() {
+    if (document.hidden || sending) return;
+    try {
+      const status = await (await fetch('/api/status')).json();
+      if (sending) return;
+      show(status);
+      $('frame').src = '/api/frame.png?' + Date.now();
+      offline = false;
+    } catch {
+      if (!offline) toast("Can't reach the display. Trying again…");
+      offline = true;
+    }
+  }
+
+  for (let i = 0; i <= 10; i++) $('SLOWDOWN').add(new Option(i, i));
+  $('frame').onload = event => event.target.style.setProperty('--leds', event.target.naturalWidth);
+  $('power').onchange = event => send('/api/settings', {POWER: event.target.checked ? 'on' : 'off'});
+  for (const name of ['STYLE', 'TRANSITION'])
+    $(name).onchange = event => send('/api/settings', {[name]: event.target.value});
+  $('BRIGHTNESS').oninput = event => { $('brightness-value').textContent = event.target.value + '%'; };
+  $('BRIGHTNESS').onchange = event => send('/api/settings', {BRIGHTNESS: Number(event.target.value)});
+  $('BOARD').onchange = event => send('/api/settings', {BOARD: event.target.value});
+  $('SLOWDOWN').onchange = event => send('/api/settings', {SLOWDOWN: Number(event.target.value)});
+  $('test').onclick = () => send('/api/test');
+  $('restart').onclick = async () => { if (await send('/api/restart')) toast('Restarting. This takes about 10 seconds.'); };
+  $('relogin').onclick = () => { loggingIn = true; refresh(); };
+  $('cancel-login').onclick = () => { loggingIn = false; refresh(); };
+  $('cancel-keys').onclick = () => { editingKeys = false; refresh(); };
+  for (const button of document.querySelectorAll('.edit-keys')) button.onclick = () => { editingKeys = true; refresh(); };
+
+  $('keys').onsubmit = async event => {
+    event.preventDefault();
+    if (await send('/api/keys', {id: $('id').value, secret: $('secret').value})) {
+      $('keys').reset();
+      editingKeys = false;
+      refresh();
+    }
+  };
+  $('login').onsubmit = async event => {
+    event.preventDefault();
+    if (await send('/api/login', {address: $('address').value})) {
+      $('login').reset();
+      loggingIn = false;
+      toast('Spotify is connected.');
+      refresh();
+    }
+  };
+
+  refresh();
+  setInterval(refresh, 2000);
+  document.addEventListener('visibilitychange', refresh);
+</script>
+</body>
+</html>

@@ -15,14 +15,25 @@ STYLE=full
 TRANSITION=fade
 BRIGHTNESS=50
 SLOWDOWN=2
+POWER=on
 grep -qsE '(Pi|Module) 4' /proc/device-tree/model && SLOWDOWN=4
-# shellcheck disable=SC1091
-[ -f settings.conf ] && . ./settings.conf
+
+load_settings() {
+  # shellcheck disable=SC1091
+  if [ -f settings.conf ]; then . ./settings.conf; fi
+}
+load_settings
 
 ui() { whiptail --title "Spotify Matrix" "$@" 3>&1 1>&2 2>&3; }
 say() { ui --msgbox "$1" 20 74; }
 pause() { read -rp "Press Enter to continue. " _; }
-save() { declare -p BOARD STYLE TRANSITION BRIGHTNESS SLOWDOWN > settings.conf; }
+
+# save NAME VALUE changes one setting, keeping anything the web page has changed meanwhile.
+save() {
+  load_settings
+  printf -v "$1" %s "$2"
+  declare -p BOARD STYLE TRANSITION BRIGHTNESS SLOWDOWN POWER > settings.conf
+}
 
 software_ready() { "$PY" -c 'import PIL, dotenv, requests, rgbmatrix' 2>/dev/null; }
 
@@ -56,8 +67,7 @@ choose_board() {
     adafruit-hat "Adafruit RGB Matrix HAT or Bonnet (most common)" \
     adafruit-hat-pwm "The same, with a wire soldered from GPIO4 to GPIO18" \
     regular "Wired straight to the Pi's pins") || return 1
-  BOARD=$choice
-  save
+  save BOARD "$choice"
   if [ "$BOARD" != adafruit-hat ] && [ -d /sys/module/snd_bcm2835 ]; then
     say "The Pi's built-in sound is on, which can make this panel flicker.
 
@@ -74,8 +84,7 @@ choose_style() {
   choice=$(ui --default-item "$STYLE" --notags --menu "How should the album art look?" 12 74 2 \
     full "Fill the whole panel" \
     disc "A spinning record") || return 1
-  STYLE=$choice
-  save
+  save STYLE "$choice"
 }
 
 choose_transition() {
@@ -86,8 +95,7 @@ choose_transition() {
     wipe "Wipe the new cover across from the left" \
     dissolve "Dissolve into the new cover, dot by dot" \
     none "Switch straight away") || return 1
-  TRANSITION=$choice
-  save
+  save TRANSITION "$choice"
 }
 
 choose_brightness() {
@@ -97,8 +105,7 @@ choose_brightness() {
     50 "Medium" \
     75 "Bright" \
     100 "Maximum, needs a strong power supply") || return 1
-  BRIGHTNESS=$choice
-  save
+  save BRIGHTNESS "$choice"
 }
 
 matrix_args() {
@@ -135,8 +142,14 @@ apply_settings() {
   sudo systemctl restart "$SERVICE"
 }
 
+web_address() {
+  local address
+  # The display prints its address when it starts, including the port if 80 was taken.
+  address=$(journalctl -u "$SERVICE" -n 50 --no-pager -o cat 2>/dev/null | sed -n 's/^Web page: //p' | tail -n 1)
+  echo "${address:-http://$(hostname).local}"
+}
+
 enable_autostart() {
-  [ -f "$TOKEN" ] || connect_spotify || return 1
   clear
   echo "Setting up automatic start..."
   if sudo tee "$UNIT" >/dev/null <<UNIT_FILE && sudo systemctl daemon-reload && sudo systemctl enable "$SERVICE" && sudo systemctl restart "$SERVICE"; then
@@ -157,6 +170,10 @@ UNIT_FILE
     sleep 4
     if service_active; then
       say "Done. The display is on now, and will start by itself whenever the Pi turns on.
+
+To connect Spotify and change settings, open this on any phone or computer on the same network:
+
+    $(web_address)
 
 You can close this window."
       return 0
@@ -180,6 +197,13 @@ This also turns the display off now." 10 74; then
   fi
 }
 
+display_args() {
+  matrix_args
+  ARGS+=(--no-browser --web-port 80)
+  [ "$POWER" = off ] && ARGS+=(--display-off)
+  return 0
+}
+
 test_panel() {
   local answer
   while true; do
@@ -196,15 +220,13 @@ test_panel() {
       good) return 0 ;;
       messy)
         if [ "$SLOWDOWN" -ge 6 ]; then
-          SLOWDOWN=2
+          save SLOWDOWN 2
           say "None of the speed settings fixed it. Check that the ribbon cable is pushed in fully at both ends, and that the panel has its own 5V power supply.
 
 On an Adafruit HAT or Bonnet, a 64x64 panel also needs the 'Address E' pads joined with solder."
-          save
           return 1
         fi
-        SLOWDOWN=$((SLOWDOWN + 1))
-        save
+        save SLOWDOWN $((SLOWDOWN + 1))
         say "Let's try sending the picture more slowly (setting $SLOWDOWN)." ;;
       nothing)
         say "Things to check:
@@ -277,27 +299,32 @@ connect_spotify() {
 }
 
 start_display() {
-  [ -f "$TOKEN" ] || connect_spotify || return 1
   if service_on; then
     clear
-    sudo systemctl start "$SERVICE" && say "The display is on. You can close this window."
+    sudo systemctl start "$SERVICE" && sleep 4 && say "The display has started. To control it, open this on any phone or computer on the same network:
+
+    $(web_address)
+
+You can close this window."
     return
   fi
+  [ -f "$TOKEN" ] || connect_spotify || return 1
   clear
   echo "Play something on Spotify and it will appear on the panel."
   echo "Press Ctrl+C to stop and go back to the menu."
   echo
-  matrix_args
-  sudo "$PY" spotify_matrix.py --no-browser "${ARGS[@]}"
+  display_args
+  sudo "$PY" spotify_matrix.py "${ARGS[@]}"
   [ $? = 0 ] || pause
 }
 
 menu() {
   local choice power power_text auto_text
   while true; do
+    load_settings
     power=start power_text="Start the display" auto_text="Start automatically when the Pi turns on"
     service_on && auto_text="Stop starting automatically when the Pi turns on"
-    service_active && power=stop power_text="Turn the display off"
+    service_active && power=stop power_text="Stop the display and its web page"
     choice=$(ui --cancel-button Quit --notags --menu "What would you like to do?" 18 74 9 \
       "$power" "$power_text" \
       auto "$auto_text" \
@@ -325,8 +352,8 @@ menu() {
 
 # Used by the boot service, which already runs as root.
 if [ "${1:-}" = --run ]; then
-  matrix_args
-  exec "$PY" spotify_matrix.py --no-browser "${ARGS[@]}"
+  display_args
+  exec "$PY" spotify_matrix.py "${ARGS[@]}"
 fi
 
 if [ "$(id -u)" = 0 ]; then
@@ -342,7 +369,7 @@ fi
 trap : INT # Ctrl+C stops the display, not this menu.
 software_ready || install_software || exit 1
 if [ ! -f settings.conf ]; then
-  if choose_board && with_service_paused test_panel && { [ -f "$TOKEN" ] || connect_spotify; } && ! service_on; then
+  if choose_board && with_service_paused test_panel && ! service_on; then
     if ui --yesno "Should the display start by itself whenever the Pi turns on?" 9 74; then
       enable_autostart
     else

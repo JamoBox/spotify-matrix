@@ -41,6 +41,8 @@ SCOPE = "user-read-currently-playing"
 class PlaybackArt:
     image_url: str
     is_playing: bool
+    title: str
+    artist: str
 
 
 @dataclass
@@ -48,6 +50,12 @@ class SharedPlaybackState:
     image_url: str | None = None
     image: Image.Image | None = None
     is_playing: bool = False
+    title: str = ""
+    artist: str = ""
+    problem: str = ""
+    display_on: bool = True
+    test_until: float = 0.0
+    last_frame: Image.Image | None = None
 
 
 @dataclass
@@ -99,6 +107,26 @@ class RateLimited(RuntimeError):
         self.retry_after = retry_after
 
 
+class LoginRequired(RuntimeError):
+    pass
+
+
+class LoginDenied(RuntimeError):
+    pass
+
+
+def callback_code(query: str, expected_state: str | None) -> str:
+    """Return the login code from Spotify's callback address, if it belongs to this login attempt."""
+    params = urllib.parse.parse_qs(query)
+    if not expected_state or params.get("state", [""])[0] != expected_state:
+        raise ValueError("This is not from the current login attempt.")
+    if "error" in params:
+        raise LoginDenied(f"Spotify login was not completed: {params['error'][0]}")
+    if "code" not in params:
+        raise ValueError("The login code is missing.")
+    return params["code"][0]
+
+
 def project_owner() -> tuple[int, int] | None:
     """When running as root, return the user and group that own this script, unless that is root."""
     if os.name != "posix" or os.geteuid() != 0:
@@ -115,6 +143,19 @@ def restrict_to_owner(path: Path, mode: int) -> None:
         os.chown(path, *owner)
 
 
+def write_private(path: Path, text: str) -> None:
+    """Replace path in one step with a file that only its owner can read."""
+    temp = path.with_name(path.name + ".tmp")
+    temp.unlink(missing_ok=True)
+    descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    restrict_to_owner(temp, 0o600)
+    os.replace(temp, path)
+
+
 class SpotifyClient:
     def __init__(
         self,
@@ -124,6 +165,7 @@ class SpotifyClient:
         token_cache: Path,
         open_browser: bool,
         auth_timeout: float,
+        web_login: bool = False,
     ) -> None:
         self.client_id = client_id
         self.client_secret = client_secret
@@ -131,9 +173,64 @@ class SpotifyClient:
         self.token_cache = token_cache
         self.open_browser = open_browser
         self.auth_timeout = auth_timeout
+        self.web_login = web_login
+        self.login_state: str | None = None
+        # The web page can log in while the display is asking what is playing.
+        self.lock = threading.RLock()
         self.token = self._load_token()
 
-    def get_currently_playing(self, retry_auth: bool = True) -> dict[str, Any] | None:
+    def set_keys(self, client_id: str, client_secret: str) -> None:
+        with self.lock:
+            self.client_id, self.client_secret = client_id, client_secret
+            self.token = None
+            self.token_cache.unlink(missing_ok=True)
+
+    def begin_login(self) -> str:
+        """Return the Spotify address to visit. finish_login takes the address it ends up at."""
+        self.login_state = secrets.token_urlsafe(18)
+        return self._auth_url(self.login_state)
+
+    def finish_login(self, address: str) -> None:
+        code = callback_code(urllib.parse.urlparse(address.strip()).query, self.login_state)
+        with self.lock:
+            try:
+                self._exchange_code(code)
+            except RuntimeError as exc:
+                if "invalid_client" in str(exc):
+                    raise RuntimeError("Spotify did not accept the Client ID and Secret. Check them and try again.") from exc
+                if "invalid_grant" in str(exc):
+                    raise RuntimeError("That login has already been used or has expired. Log in to Spotify again.") from exc
+                raise
+        self.login_state = None
+
+    def _auth_url(self, state: str) -> str:
+        query = urllib.parse.urlencode(
+            {
+                "client_id": self.client_id,
+                "response_type": "code",
+                "redirect_uri": self.redirect_uri,
+                "scope": SCOPE,
+                "state": state,
+            }
+        )
+        return f"{AUTH_URL}?{query}"
+
+    def _exchange_code(self, code: str) -> dict[str, Any]:
+        token = self._post_token(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": self.redirect_uri,
+            }
+        )
+        self._save_token(token)
+        return token
+
+    def get_currently_playing(self) -> dict[str, Any] | None:
+        with self.lock:
+            return self._get_currently_playing()
+
+    def _get_currently_playing(self, retry_auth: bool = True) -> dict[str, Any] | None:
         token = self._valid_access_token()
         response = http_request(
             "GET",
@@ -147,7 +244,7 @@ class SpotifyClient:
             return None
         if response.status == 401 and retry_auth:
             self._refresh_access_token()
-            return self.get_currently_playing(retry_auth=False)
+            return self._get_currently_playing(retry_auth=False)
         if response.status == 429:
             retry_after = response.headers.get("Retry-After", "")
             raise RateLimited(max(int(retry_after), 1) if retry_after.isdecimal() else 5)
@@ -202,20 +299,14 @@ class SpotifyClient:
             if not self.token_cache.parent.exists():
                 self.token_cache.parent.mkdir(parents=True)
                 restrict_to_owner(self.token_cache.parent, 0o700)
-            temp_cache = self.token_cache.with_name(self.token_cache.name + ".tmp")
-            temp_cache.unlink(missing_ok=True)
-            # Created private, so the token is never readable by others.
-            descriptor = os.open(temp_cache, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as token_file:
-                json.dump(token, token_file, indent=2)
-                token_file.flush()
-                os.fsync(token_file.fileno())
-            restrict_to_owner(temp_cache, 0o600)
-            os.replace(temp_cache, self.token_cache)
+            write_private(self.token_cache, json.dumps(token, indent=2))
         except OSError as exc:
             print(f"Could not save Spotify token, keeping it in memory: {exc}", flush=True)
 
     def _authorize(self) -> dict[str, Any]:
+        if self.web_login:
+            raise LoginRequired("Spotify is not connected. Use the web page to log in.")
+
         state = secrets.token_urlsafe(18)
         parsed_redirect = urllib.parse.urlparse(self.redirect_uri)
         if parsed_redirect.hostname not in {"127.0.0.1", "localhost"}:
@@ -228,32 +319,13 @@ class SpotifyClient:
             expected_state=state,
         )
 
-        query = urllib.parse.urlencode(
-            {
-                "client_id": self.client_id,
-                "response_type": "code",
-                "redirect_uri": self.redirect_uri,
-                "scope": SCOPE,
-                "state": state,
-            }
-        )
-        auth_url = f"{AUTH_URL}?{query}"
-
+        auth_url = self._auth_url(state)
         print("Open this address in a browser on any device and log in to Spotify:\n")
         print(auth_url, flush=True)
         if self.open_browser:
             webbrowser.open(auth_url)
 
-        code = callback.wait_for_code(self.auth_timeout)
-        token = self._post_token(
-            {
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": self.redirect_uri,
-            }
-        )
-        self._save_token(token)
-        return token
+        return self._exchange_code(callback.wait_for_code(self.auth_timeout))
 
     def _refresh_access_token(self) -> None:
         refresh_token = self.token.get("refresh_token") if self.token else None
@@ -325,15 +397,13 @@ class LocalCallbackServer:
         self.server = ThreadingHTTPServer((host, port), Handler)
 
     def accept(self, query: str) -> tuple[int, str]:
-        params = urllib.parse.parse_qs(query)
-        if params.get("state", [""])[0] != self.expected_state:
-            return 400, "This is not from the current login attempt."
-        if "error" in params:
-            self.error = params["error"][0]
-            return 400, "Spotify authorization failed."
-        if "code" not in params:
-            return 400, "The login code is missing."
-        self.code = params["code"][0]
+        try:
+            self.code = callback_code(query, self.expected_state)
+        except LoginDenied as exc:
+            self.error = str(exc)
+            return 400, self.error
+        except ValueError as exc:
+            return 400, str(exc)
         return 200, "Spotify authorization complete. You can close this tab."
 
     def _check_pasted_address(self) -> None:
@@ -368,7 +438,7 @@ class LocalCallbackServer:
             self.server.server_close()
 
         if self.error:
-            raise RuntimeError(f"Spotify authorization failed: {self.error}")
+            raise RuntimeError(self.error)
         if not self.code:
             raise RuntimeError(f"Spotify authorization timed out after {timeout:g} seconds.")
         return self.code
@@ -412,6 +482,9 @@ class MatrixDisplay:
         self.canvas.SetImage(image.convert("RGB"))
         self.canvas = self.matrix.SwapOnVSync(self.canvas)
 
+    def set_brightness(self, brightness: int) -> None:
+        self.matrix.brightness = brightness  # Used from the next show() onwards.
+
     def clear(self) -> None:
         self.matrix.Clear()
 
@@ -423,6 +496,9 @@ class MockDisplay:
 
     def show(self, image: Image.Image) -> None:
         image.save(self.output)
+
+    def set_brightness(self, brightness: int) -> None:
+        return
 
     def clear(self) -> None:
         return
@@ -461,6 +537,8 @@ def playback_art_from_response(playback: dict[str, Any] | None) -> PlaybackArt |
     return PlaybackArt(
         image_url=image["url"],
         is_playing=bool(playback.get("is_playing")),
+        title=str(item.get("name") or ""),
+        artist=", ".join(artist["name"] for artist in item.get("artists", [])) or item.get("show", {}).get("name", ""),
     )
 
 
@@ -599,6 +677,11 @@ def poll_spotify(
     last_status: str | None = None
 
     while not stop_event.is_set():
+        if not state.display_on:
+            # Save Spotify's request quota, but notice quickly when switched back on.
+            stop_event.wait(1)
+            continue
+
         wait_seconds = poll_seconds
         try:
             playback = spotify.get_currently_playing()
@@ -613,6 +696,7 @@ def poll_spotify(
                 with state_lock:
                     state.image_url = art.image_url
                     state.is_playing = art.is_playing
+                    state.title, state.artist = art.title, art.artist
                     if image is not None:
                         state.image = image
 
@@ -622,15 +706,23 @@ def poll_spotify(
                     state.image_url = None
                     state.image = None
                     state.is_playing = False
+                    state.title = state.artist = ""
                 status = "no currently playing item"
 
+            state.problem = ""
             if status != last_status:
                 print(f"Spotify: {status}", flush=True)
                 last_status = status
+        except LoginRequired as exc:
+            if last_status != str(exc):
+                print(exc, flush=True)
+                last_status = str(exc)
         except RateLimited as exc:
+            state.problem = str(exc)
             print(exc, flush=True)
             wait_seconds = max(poll_seconds, exc.retry_after)
         except Exception as exc:
+            state.problem = f"Could not ask Spotify what is playing: {exc}"[:300]
             print(f"Spotify poll failed: {exc}", flush=True)
 
         stop_event.wait(wait_seconds)
@@ -656,7 +748,7 @@ def run(args: argparse.Namespace) -> None:
         )
         if not value
     ]
-    if missing and not args.test_pattern:
+    if missing and not args.test_pattern and not args.web_port:
         raise SystemExit(f"Missing required environment values: {', '.join(missing)}")
 
     spotify = SpotifyClient(
@@ -666,6 +758,7 @@ def run(args: argparse.Namespace) -> None:
         token_cache=args.token_cache,
         open_browser=not args.no_browser,
         auth_timeout=args.auth_timeout_seconds,
+        web_login=bool(args.web_port) and not args.auth_only,
     )
 
     if args.auth_only:
@@ -676,10 +769,20 @@ def run(args: argparse.Namespace) -> None:
         print(f"Spotify login OK. Token cache: {args.token_cache}")
         return
 
+    playback_state = SharedPlaybackState(display_on=not args.display_off)
+    stop_event = threading.Event()
+    web_server = None
+    if args.web_port and not args.test_pattern:
+        import web
+
+        web_server = web.bind(args.web_port, web.Control(args, playback_state, spotify, stop_event, write_private))
+
     if not args.test_pattern:
         # Log in before the matrix drops root, so the token can be saved.
         try:
             spotify.authorize()
+        except LoginRequired:
+            pass  # The web page asks for it.
         except Exception as exc:
             print(f"Spotify login failed, will retry: {exc}", flush=True)
 
@@ -688,6 +791,9 @@ def run(args: argparse.Namespace) -> None:
         display = MockDisplay(args.mock_output)
     else:
         display = MatrixDisplay(args)
+
+    if web_server:
+        threading.Thread(target=web_server.serve_forever, daemon=True).start()
 
     size = min(args.rows, args.cols)
 
@@ -705,9 +811,7 @@ def run(args: argparse.Namespace) -> None:
         return
 
     idle = render_idle(size)
-    playback_state = SharedPlaybackState()
     playback_lock = threading.Lock()
-    stop_event = threading.Event()
     poll_thread = threading.Thread(
         target=poll_spotify,
         args=(spotify, playback_state, playback_lock, stop_event, args.poll_seconds),
@@ -716,52 +820,75 @@ def run(args: argparse.Namespace) -> None:
     poll_thread.start()
 
     angle = 0.0
-    shown: tuple[Image.Image | None, float] | None = None
+    shown: tuple[Image.Image | None, bool, bool] | None = None
+    shown_angle = angle
+    shown_brightness = args.brightness
     fitted_art: Image.Image | None = None
     last_image: Image.Image | None = None
     transition_from: Image.Image | None = None
     transition_start = 0.0
-    art_size = size if args.full_art else size - record_margin(size) * 2
+    test_offset = 0
     last_frame = time.monotonic()
 
+    def show(image: Image.Image) -> None:
+        nonlocal last_image
+        display.show(image)
+        last_image = playback_state.last_frame = image
+
     try:
-        while True:
+        # The web page can change args and playback_state at any time.
+        while not stop_event.is_set():
             frame_start = time.monotonic()
             with playback_lock:
                 current_art_image = playback_state.image
                 is_playing = playback_state.is_playing
+            display_on, full_art, brightness = playback_state.display_on, args.full_art, args.brightness
 
             now = time.monotonic()
             delta = now - last_frame
             last_frame = now
 
-            if is_playing and current_art_image is not None and not args.full_art:
+            redraw = brightness != shown_brightness
+            if redraw:
+                display.set_brightness(brightness)
+                shown_brightness = brightness
+
+            if now < playback_state.test_until:
+                show(render_test_pattern(size, test_offset))
+                test_offset = (test_offset + 1) % size
+                shown = None
+                time.sleep(1.0 / args.fps)
+                continue
+
+            if display_on and is_playing and current_art_image is not None and not full_art:
                 angle = (angle - 360.0 * (args.rpm / 60.0) * delta) % 360.0
 
-            art_changed = shown is None or shown[0] is not current_art_image
-            if art_changed:
+            if shown is None or shown[0] is not current_art_image or shown[1:] != (full_art, display_on):
+                shown = (current_art_image, full_art, display_on)
+                art_size = size if full_art else size - record_margin(size) * 2
                 fitted_art = fit_art(current_art_image, art_size) if current_art_image else None
-                if args.transition != "none":
-                    transition_from = last_image
-                    transition_start = time.monotonic()
+                redraw = True
+                transition_from = last_image
+                transition_start = time.monotonic()
 
             # The matrix keeps showing the last frame, so only draw when something changed.
-            if art_changed or shown[1] != angle or transition_from is not None:
-                if fitted_art is None:
+            if redraw or shown_angle != angle or transition_from is not None:
+                shown_angle = angle
+                if not display_on:
+                    image = Image.new("RGB", (size, size))
+                elif fitted_art is None:
                     image = idle
-                elif args.full_art:
+                elif full_art:
                     image = fitted_art
                 else:
                     image = render_record(fitted_art, angle, size)
                 if transition_from is not None:
                     progress = (time.monotonic() - transition_start) / args.transition_seconds
-                    if progress < 1:
+                    if args.transition != "none" and progress < 1:
                         image = render_transition(transition_from, image, args.transition, progress)
                     else:
                         transition_from = None
-                display.show(image)
-                last_image = image
-                shown = (current_art_image, angle)
+                show(image)
 
             if args.once:
                 break
@@ -816,6 +943,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mock-output", type=Path, help="Write the current frame PNG instead of using RGB matrix hardware.")
     parser.add_argument("--preview-frames", type=Path, help="Render sample spinning-album-art disk frames and exit.")
     parser.add_argument("--auth-timeout-seconds", type=positive_float, default=300.0, help="Give up waiting for the Spotify login callback after this long.")
+    parser.add_argument("--web-port", type=int, default=0, help="Serve a control page on this port, for example 80.")
+    parser.add_argument("--display-off", action="store_true", help="Start with the display dark, to be turned on from the web page.")
     parser.add_argument("--auth-only", action="store_true", help="Authorize Spotify, cache the token, and exit without using the matrix.")
     parser.add_argument("--test-pattern", action="store_true", help="Show a bright moving color test pattern without using Spotify.")
     parser.add_argument("--once", action="store_true", help="Render one frame and exit.")

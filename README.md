@@ -21,9 +21,17 @@ cd spotify-matrix
 ./start.sh
 ```
 
-A menu installs what is missing, tests the panel, connects your Spotify account and starts the display. Run `./start.sh` again whenever you want to start it or change something. Press Ctrl+C to stop the display and return to the menu.
+A menu installs what is missing, tests the panel and starts the display. Run `./start.sh` again whenever you want to start it or change something. Press Ctrl+C to stop the display and return to the menu.
 
-The menu can also start the display automatically whenever the Pi turns on. If it doesn't appear after a restart, this shows why:
+## Control page
+
+While the display is running, open `http://raspberrypi.local` on any phone or computer on the same network, using your Pi's own name. From there you can turn the display on and off, change how it looks, and connect Spotify. If the address doesn't work, use the Pi's IP address, which `hostname -I` shows.
+
+There is no password, so anyone on your network can use the page. It only answers devices on the local network. Don't forward its port to the internet.
+
+## Automatic start
+
+The menu can start the display automatically whenever the Pi turns on. If it doesn't appear after a restart, this shows why:
 
 ```bash
 journalctl -u spotify-matrix -n 30
@@ -34,6 +42,7 @@ Everything below is optional, for doing the same steps by hand.
 ## Files
 
 - `start.sh` - setup menu and launcher.
+- `web.py`, `web.html` - control page.
 - `settings.conf` - choices made in the menu, ignored by Git.
 - `spotify_matrix.py` - Pi runtime script.
 - `.env` - local Spotify credentials, ignored by Git.
