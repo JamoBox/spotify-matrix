@@ -1,3 +1,4 @@
 # The matrix library reads Pillow's memory directly, using the layout from before version 12.
 Pillow>=9.4,<12
 python-dotenv>=0.21
+segno>=1.4

@@ -64,6 +64,8 @@
   summary { cursor: pointer; font-size: 1.05rem; font-weight: 600; }
   details[open] summary { margin-bottom: 16px; }
   .problem { color: var(--bad); overflow-wrap: anywhere; }
+  body.setup main { max-width: 520px; }
+  body.setup .now, body.setup section:not(#wifi) { display: none; }
   #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); padding: 12px 18px; border-radius: 8px; background: var(--ink); color: var(--bg); overflow-wrap: anywhere; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -78,6 +80,34 @@
   </div>
 
   <div class="sections">
+    <section id="wifi" hidden>
+      <h2>Connect the display to your Wi-Fi</h2>
+      <form id="wifi-form">
+        <p id="wifi-problem" class="problem" hidden></p>
+        <label class="name" for="ssid">Your Wi-Fi network</label>
+        <select id="ssid" required></select>
+        <div id="hidden-network" hidden>
+          <label class="name" for="ssid-typed">Network name</label>
+          <input id="ssid-typed" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div id="wifi-password-row">
+          <label class="name" for="wifi-password">Its password</label>
+          <input id="wifi-password" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+        </div>
+        <p class="soft">The display only works with 2.4 GHz Wi-Fi. Most home Wi-Fi has it, but some networks with “5G” in their name don't.</p>
+        <div class="buttons"><button class="main">Connect</button></div>
+      </form>
+      <div id="wifi-joining" hidden>
+        <p><b>Now look at the panel.</b> The display is joining <b id="joining-name"></b>, so this page will stop working.</p>
+        <ol>
+          <li>Wait until the panel says <b>Wi-Fi OK!</b></li>
+          <li>Check that your phone is back on your home Wi-Fi.</li>
+          <li>Open <code id="wifi-home"></code></li>
+        </ol>
+        <p class="soft">If it can't connect, the panel shows the code again after about a minute. Scan it to have another go.</p>
+      </div>
+    </section>
+
     <section id="spotify">
       <h2>Spotify</h2>
       <div id="connected" hidden>
@@ -151,6 +181,10 @@
 
     <section>
       <h2>Looking after it</h2>
+      <div id="wifi-row" hidden>
+        <p>Wi-Fi: <span id="wifi-name"></span></p>
+        <div class="buttons" style="margin-bottom:20px"><button id="change-wifi">Change Wi-Fi</button></div>
+      </div>
       <p>Version: <span id="version"></span></p>
       <div class="buttons"><button id="update">Update to the latest version</button></div>
       <p class="soft" style="margin:16px 0 0">Before you unplug the Pi, shut it down safely: run <code>./start.sh</code> on it and choose “Shut down the Pi safely”. To make the panel dark, just turn off Display on this page.</p>
@@ -161,7 +195,7 @@
 
 <script>
   const $ = id => document.getElementById(id);
-  let version = '', editingKeys = false, loggingIn = false, sending = 0, offline = false, toastTimer;
+  let version = '', editingKeys = false, loggingIn = false, sending = 0, offline = false, joining = false, wifiList = '', toastTimer;
 
   function toast(text) {
     $('toast').textContent = text;
@@ -215,12 +249,37 @@
     $('problem').hidden = !status.problem;
     $('problem').textContent = status.problem;
 
+    showWifi(status.wifi);
+
     if (status.restart_needed) $('panel-setup').open = true;
     $('restart').hidden = !(status.restart_needed && status.can_restart);
     $('restart-note').hidden = !status.restart_needed;
     $('restart-note').textContent = status.can_restart ? 'The display has to restart to use these.' : 'These will be used the next time the display starts.';
     $('test').disabled = status.testing;
     $('test').textContent = status.testing ? 'Showing test stripes…' : 'Show test stripes';
+  }
+
+  function showWifi(wifi) {
+    const setup = !!wifi && (wifi.state === 'setup' || wifi.state === 'joining');
+    joining = !!wifi && wifi.state === 'joining';
+    document.body.classList.toggle('setup', setup);
+    $('wifi').hidden = !setup;
+    $('wifi-row').hidden = !wifi || wifi.state !== 'online';
+    if (!wifi) return;
+    $('wifi-name').textContent = wifi.current || 'connected with a cable';
+    $('wifi-form').hidden = joining;
+    $('wifi-joining').hidden = !joining;
+    $('wifi-home').textContent = wifi.home;
+    $('wifi-problem').hidden = !wifi.problem;
+    $('wifi-problem').textContent = wifi.problem;
+    const list = JSON.stringify(wifi.networks);
+    if (list !== wifiList || !$('ssid').options.length) { // Rebuilding the list would undo the choice being made.
+      wifiList = list;
+      const chosen = $('ssid').value;
+      $('ssid').replaceChildren(new Option('Choose…', ''), ...wifi.networks.map(n => new Option(n.ssid, 'n' + n.ssid)), new Option('My network isn\'t listed', 'other'));
+      if (chosen) $('ssid').value = chosen;
+      $('ssid').onchange();
+    }
   }
 
   async function refresh() {
@@ -232,7 +291,7 @@
       $('frame').src = '/api/frame.png?' + Date.now();
       offline = false;
     } catch {
-      if (!offline) toast("Can't reach the display. Trying again…");
+      if (!offline && !joining) toast("Can't reach the display. Trying again…");
       offline = true;
     }
   }
@@ -254,6 +313,23 @@
     await send('/api/update');
     event.target.disabled = false;
     event.target.textContent = 'Update to the latest version';
+  };
+  $('ssid').onchange = () => {
+    const choice = $('ssid').value, other = choice === 'other';
+    const network = JSON.parse(wifiList || '[]').find(n => 'n' + n.ssid === choice);
+    $('hidden-network').hidden = !other;
+    $('ssid-typed').required = other;
+    $('wifi-password-row').hidden = !!network && !network.secure;
+  };
+  $('wifi-form').onsubmit = event => {
+    event.preventDefault();
+    const other = $('ssid').value === 'other';
+    const ssid = other ? $('ssid-typed').value : $('ssid').value.slice(1);
+    $('joining-name').textContent = ssid;
+    send('/api/wifi', {ssid, password: $('wifi-password').value, hidden: other});
+  };
+  $('change-wifi').onclick = () => {
+    if (confirm("The display will leave its Wi-Fi and show how to choose another one. You need to be near it, with your phone.\n\nIf you don't choose one, it goes back to this Wi-Fi after about 5 minutes.")) send('/api/wifi/setup');
   };
   $('relogin').onclick = () => { loggingIn = true; refresh(); };
   $('cancel-login').onclick = () => { loggingIn = false; refresh(); };

@@ -48,7 +48,7 @@ pause() { read -rp "Press Enter to continue. " _; }
 
 # --- Software
 
-software_ready() { "$PY" -c 'import PIL, dotenv, rgbmatrix; assert int(PIL.__version__.split(".")[0]) < 12' 2>/dev/null; }
+software_ready() { "$PY" -c 'import PIL, dotenv, rgbmatrix, segno; assert int(PIL.__version__.split(".")[0]) < 12' 2>/dev/null && [ -x /usr/sbin/dnsmasq ]; }
 
 install_software() {
   ui --yes-button Install --no-button Quit --yesno \
@@ -66,7 +66,7 @@ You may be asked for your Pi password. Nothing appears while you type it." 16 74
   # python3-pil also has the Pillow header that the matrix library needs. The two must match,
   # so .venv shares the system's Pillow instead of downloading a newer one.
   sudo apt-get update &&
-    sudo apt-get install -y git g++ cmake ninja-build python3-dev python3-venv python3-pil python3-dotenv &&
+    sudo apt-get install -y git g++ cmake ninja-build python3-dev python3-venv python3-pil python3-dotenv dnsmasq-base &&
     python3 -m venv --system-site-packages .venv &&
     "$PY" -m pip install -r requirements.txt &&
     { "$PY" -c 'import rgbmatrix' 2>/dev/null || "$PY" -m pip install "$MATRIX_LIB"; } &&
@@ -216,8 +216,7 @@ unit_text() {
   cat <<UNIT_FILE
 [Unit]
 Description=Spotify Matrix
-Wants=network-online.target
-After=network-online.target
+After=NetworkManager.service
 
 [Service]
 ExecStart=/bin/bash "$PWD/start.sh" --run
@@ -308,6 +307,33 @@ show_messages() {
   rm -f "$file"
 }
 
+change_wifi() {
+  local port result
+  if ! port=$(page_port); then
+    say "The display isn't running. Choose 'Start the display' first."
+    return 1
+  fi
+  ui --yes-button "Continue" --no-button "Cancel" --yesno \
+"The Pi will leave its Wi-Fi and make its own network, called Matrix. The panel shows how to join it with your phone and choose another Wi-Fi.
+
+Only do this when you're near the panel. If you're using SSH over Wi-Fi, this window will stop responding.
+
+If you don't choose a Wi-Fi, the Pi looks for its usual one again after about 5 minutes." 17 74 || return 0
+  result=$("$PY" - "$port" <<'PYTHON'
+import json, sys, urllib.error, urllib.request
+url = f"http://127.0.0.1:{sys.argv[1]}/api/wifi/setup"
+request = urllib.request.Request(url, b"{}", {"Content-Type": "application/json"})
+try:
+    print(json.load(urllib.request.urlopen(request, timeout=20))["message"])
+except urllib.error.HTTPError as error:
+    print(json.load(error)["error"])
+except OSError:
+    print("The display didn't answer. Try again in a minute.")
+PYTHON
+  )
+  say "$result"
+}
+
 toggle_autostart() {
   clear
   if service_on; then
@@ -365,12 +391,13 @@ menu() {
     power=start power_text="Start the display" auto_text="Start by itself when the Pi turns on: OFF"
     service_active && power=stop power_text="Stop the display"
     service_on && auto_text="Start by itself when the Pi turns on: ON"
-    choice=$(ui --cancel-button Quit --notags --menu "To connect Spotify or change how the display looks, use the control page in your web browser." 19 74 9 \
+    choice=$(ui --cancel-button Quit --notags --menu "To connect Spotify or change how the display looks, use the control page in your web browser." 20 74 10 \
       page "Show the control page's address" \
       "$power" "$power_text" \
       auto "$auto_text" \
       test "Test the panel" \
       board "Change how the panel is connected" \
+      wifi "Change the Wi-Fi" \
       update "Update to the latest version" \
       messages "Show recent messages, to find a problem" \
       shutdown "Shut down the Pi safely" \
@@ -382,6 +409,7 @@ menu() {
       auto) toggle_autostart ;;
       test) with_service_paused test_panel ;;
       board) choose_board && service_active && start_display ;;
+      wifi) change_wifi ;;
       update) update_from_menu ;;
       messages) show_messages ;;
       shutdown) shut_down_pi ;;
@@ -390,8 +418,25 @@ menu() {
   done
 }
 
+# Lets the display change the Pi's Wi-Fi after it has given up root, and makes phones that join the
+# Pi's own Wi-Fi open the control page by themselves.
+allow_wifi_setup() {
+  local rules=/etc/polkit-1/rules.d/49-spotify-matrix.rules shared=/etc/NetworkManager/dnsmasq-shared.d
+  command -v nmcli >/dev/null || return 0
+  [ -d "${rules%/*}" ] && cat > "$rules" <<RULES
+polkit.addRule(function(action, subject) {
+  var allowed = ["network-control", "wifi.scan", "wifi.share.protected", "settings.modify.system"];
+  if (subject.user == "$(stat -c %U .)" && allowed.some(function(name) {
+    return action.id == "org.freedesktop.NetworkManager." + name;
+  })) return polkit.Result.YES;
+});
+RULES
+  mkdir -p "$shared" && echo "address=/#/10.42.0.1" > "$shared/spotify-matrix.conf"
+}
+
 # The service already runs this as root.
 if [ "${1:-}" = --run ]; then
+  [ "$(id -u)" = 0 ] && allow_wifi_setup
   matrix_args
   ARGS+=(--web-port "$WEB_PORT" --transition "$TRANSITION")
   [ "$STYLE" = full ] && ARGS+=(--full-art)

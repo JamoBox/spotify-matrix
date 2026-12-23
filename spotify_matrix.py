@@ -790,10 +790,17 @@ def run(args: argparse.Namespace) -> None:
     playback_state = SharedPlaybackState(display_on=not args.display_off)
     stop_event = threading.Event()
     web_server = None
+    network = None
     if args.web_port and not args.test_pattern:
         import web
+        import wifi
 
-        web_server = web.bind(args.web_port, web.Control(args, playback_state, spotify, stop_event, write_private))
+        control = web.Control(args, playback_state, spotify, stop_event, write_private)
+        web_server = web.bind(args.web_port, control)
+        # Only the background service has permission to change the Pi's Wi-Fi.
+        if web_server and control.can_restart and wifi.available():
+            password_file = args.token_cache.with_name("wifi_password")
+            network = control.wifi = wifi.Wifi(web_server.server_port, password_file, write_private)
 
     if not args.test_pattern:
         # Log in before the matrix drops root, so the token can be saved.
@@ -812,6 +819,8 @@ def run(args: argparse.Namespace) -> None:
 
     if web_server:
         threading.Thread(target=web_server.serve_forever, daemon=True).start()
+    if network:
+        threading.Thread(target=network.watch, args=(stop_event,), daemon=True).start()
 
     size = min(args.rows, args.cols)
 
@@ -878,6 +887,14 @@ def run(args: argparse.Namespace) -> None:
                 time.sleep(1.0 / args.fps)
                 continue
 
+            message = network.screen(now, display_on, current_art_image is not None) if network else None
+            if message is not None:
+                if message is not last_image or redraw:
+                    show(message)
+                shown = None
+                time.sleep(1.0 / args.fps)
+                continue
+
             if display_on and is_playing and current_art_image is not None and not full_art:
                 angle = (angle - 360.0 * (args.rpm / 60.0) * delta) % 360.0
 
@@ -916,6 +933,8 @@ def run(args: argparse.Namespace) -> None:
         stop_event.set()
         poll_thread.join(timeout=1)
         display.clear()
+        if network:
+            network.close()
 
 
 def positive_float(value: str) -> float:

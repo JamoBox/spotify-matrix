@@ -19,14 +19,25 @@ The menu saves a copy of the Pi's settings before it changes them. To undo the c
 | `start.sh` | Setup, menu, updates and the command the background service runs |
 | `spotify_matrix.py` | The display itself |
 | `web.py`, `web.html` | The control page |
+| `wifi.py` | Wi-Fi setup, and the messages the panel shows during it |
 | `tests/` | Self-checks |
 | `settings.conf` | Your choices. Not in Git. |
 | `.env` | Your Spotify app keys. Not in Git. |
 | `.cache/spotify_token.json` | Your Spotify login. Not in Git. |
+| `.cache/wifi_password` | The password of the Pi's own Wi-Fi. Delete it to get a new one. Not in Git. |
 
 The background service is `/etc/systemd/system/spotify-matrix.service`. Follow its messages with `journalctl -u spotify-matrix -f`.
 
 The program starts as root, which the panel needs, then switches to the user who owns the folder.
+
+## How Wi-Fi setup works
+
+It uses NetworkManager, which Raspberry Pi OS already has. After 2 minutes without a network, or 20 seconds if no Wi-Fi was ever saved, the Pi starts its own. If nobody uses it for 5 minutes, the Pi looks for its saved Wi-Fi again, so it recovers by itself after a power cut.
+
+Each time the service starts, it writes two files:
+
+- `/etc/polkit-1/rules.d/49-spotify-matrix.rules` lets your user change the Pi's Wi-Fi without root.
+- `/etc/NetworkManager/dnsmasq-shared.d/spotify-matrix.conf` sends phones on the Pi's own network to the control page. It affects any other connection that you share from this Pi.
 
 ## Running it by hand
 
@@ -63,6 +74,7 @@ Run the self-checks from the project folder:
 .venv/bin/python -m tests.test_auth
 .venv/bin/python -m tests.test_display
 .venv/bin/python -m tests.test_web
+.venv/bin/python -m tests.test_wifi
 ```
 
 `requirements.txt` keeps Pillow below version 12 because the pinned [rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix) library reads Pillow's memory directly, and that layout changed in version 12. If you change the pinned version in `start.sh`, check this again.

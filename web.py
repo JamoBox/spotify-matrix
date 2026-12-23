@@ -51,6 +51,7 @@ class Control:
         # systemd sets this, and starts the display again after it stops.
         self.can_restart = "INVOCATION_ID" in os.environ
         self.version = ""
+        self.wifi: Any = None
 
     def run(self, *command: str) -> subprocess.CompletedProcess[str]:
         # The service starts as root, so HOME may be a folder we can no longer read.
@@ -110,6 +111,7 @@ class Control:
             "testing": time.monotonic() < state.test_until,
             "restart_needed": self.running_board != (self.args.hardware_mapping, self.args.gpio_slowdown),
             "can_restart": self.can_restart,
+            "wifi": self.wifi.status() if self.wifi else None,
         }
 
     def change_settings(self, changes: dict[str, Any]) -> None:
@@ -162,6 +164,13 @@ class Control:
                 raise ValueError("Stop the display and start it again to use the new settings.")
             self.stop_event.set()
             return "Restarting the display, which takes about 20 seconds."
+        elif path == "/api/wifi/setup":
+            if not self.wifi:
+                raise ValueError("Wi-Fi setup needs NetworkManager, which this Pi isn't using.")
+            self.wifi.ask_for_setup()
+            return "Starting Wi-Fi setup. In about 20 seconds, the panel will show what to do."
+        elif path == "/api/wifi" and self.wifi:
+            self.wifi.ask_to_join(str(body.get("ssid", "")), str(body.get("password", "")), body.get("hidden") is True)
         elif path == "/api/update":
             return self.update()
         else:
@@ -211,8 +220,14 @@ def make_handler(control: Control) -> type[BaseHTTPRequestHandler]:
 
         def allowed(self) -> bool:
             client = ipaddress.ip_address(self.client_address[0])
+            if control.wifi:
+                control.wifi.seen(self.client_address[0])
             if client.is_private and is_local_name(self.headers.get("Host", "")):
                 return True
+            # Phones test a new network by opening a known website. Sending that here makes them show this page.
+            if client.is_private and self.command == "GET" and control.wifi and control.wifi.state == "setup":
+                self.reply(302, b"", Location=f"http://{control.wifi.host}/")
+                return False
             self.fail(403, f"This page only works on your own network. Try http://{socket.gethostname()}.local")
             return False
 

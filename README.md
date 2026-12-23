@@ -34,7 +34,7 @@ Keep everything unplugged until the end of this step.
 3. When it offers to customise the settings, fill in:
    - **Hostname:** `spotify`
    - **Username and password:** choose your own and write them down.
-   - **Wi-Fi:** your network's name and password.
+   - **Wi-Fi:** your network's name and password. A Pi Zero 2 W needs a 2.4 GHz network.
    - **SSH:** turn it on, using a password.
 4. Write the card, put it in the Pi, then plug in the panel's power and the Pi's power. The first start takes a few minutes.
 
@@ -83,8 +83,21 @@ Use the control page to:
 - fill the panel with the art, or show it as a spinning record
 - change the brightness, and the animation between albums
 - update to the latest version
+- change the Wi-Fi
 
 There is no password, so anyone on your network can use the page. Don't make it available on the internet.
+
+## Changing the Wi-Fi
+
+If the display can't find its Wi-Fi, because you've moved house or changed your router, it makes its own network so that you can choose a new one. This also works if you set the display up for somebody else: they just plug it in at home.
+
+1. Turn the display on and wait about 3 minutes, until the panel shows a square code.
+2. Scan the code with your phone's camera and join the network it offers. If it won't scan, step back a little. The panel also shows the network's name, **Matrix**, and its password, so you can join it in your phone's Wi-Fi settings.
+3. Your phone should open the setup page by itself. If it doesn't, open `http://10.42.0.1` in your browser. If your phone warns that this Wi-Fi has no internet, stay connected.
+4. Choose your Wi-Fi, type its password and choose **Connect**.
+5. Wait for **Wi-Fi OK!** on the panel, which also shows the address of the control page.
+
+To change the Wi-Fi while the display is still connected, choose **Change Wi-Fi** on the control page, or run `./start.sh` and choose **Change the Wi-Fi**.
 
 ## Looking after it
 
@@ -99,7 +112,7 @@ cd spotify-matrix
 
 Choose **Shut down the Pi safely** and wait for the Pi's green light to stop blinking. To turn it back on, plug it in again.
 
-The same menu can also test the panel, stop the display, change how the panel is connected and show recent messages.
+The same menu can also test the panel, stop the display, change how the panel is connected, change the Wi-Fi and show recent messages.
 
 ## If something goes wrong
 
@@ -107,6 +120,8 @@ The same menu can also test the panel, stop the display, change how the panel is
 | --- | --- |
 | `ssh` can't find the Pi | Wait a few minutes after plugging it in. If it still fails, look up the Pi's IP address in your router's list of devices and use that instead of `spotify.local`. If the Pi isn't in the list, prepare the SD card again and check the Wi-Fi details. |
 | The control page doesn't open | Check that your phone or computer is on the same network as the Pi, and that the address starts with `http://`, not `https://`. Then run `./start.sh` and choose **Show the control page's address**, which also gives an address that uses numbers. |
+| The panel says **Looking for Wi-Fi** | Wait about 3 minutes. If your Wi-Fi doesn't come back, the panel shows how to choose another. |
+| Your Wi-Fi isn't in the list | Move the display closer to the router. A Pi Zero 2 W can only use 2.4 GHz Wi-Fi, so check that it is turned on in your router's settings. Work and school Wi-Fi that needs a username won't work. |
 | The panel is dark | Check that **Display** is on in the control page. Check the panel's power supply, and that the ribbon cable goes to the panel's input. Then run `./start.sh` and choose **Test the panel**. |
 | The picture is garbled, or half of it is missing or repeated | Check the Address E solder joint from step 1. Then open **Panel setup** on the control page and try a higher signal delay. |
 | The picture flickers | Open **Panel setup** and try a different signal delay. If it still flickers, see [Reducing flicker](docs/advanced.md#reducing-flicker). |
@@ -120,6 +135,7 @@ The same menu can also test the panel, stop the display, change how the panel is
 ```bash
 sudo systemctl disable --now spotify-matrix
 sudo rm /etc/systemd/system/spotify-matrix.service
+sudo rm -f /etc/polkit-1/rules.d/49-spotify-matrix.rules /etc/NetworkManager/dnsmasq-shared.d/spotify-matrix.conf
 rm -rf ~/spotify-matrix
 ```
 
