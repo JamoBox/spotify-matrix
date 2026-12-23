@@ -99,11 +99,20 @@ class RateLimited(RuntimeError):
         self.retry_after = retry_after
 
 
+def project_owner() -> tuple[int, int] | None:
+    """When running as root, return the user and group that own this script, unless that is root."""
+    if os.name != "posix" or os.geteuid() != 0:
+        return None
+    info = Path(__file__).resolve().stat()
+    return (info.st_uid, info.st_gid) if info.st_uid != 0 else None
+
+
 def restrict_to_owner(path: Path, mode: int) -> None:
-    """Make path private, and owned by the real user when running under sudo."""
+    """Make path private, and never leave it owned by root under sudo or a boot service."""
     os.chmod(path, mode)
-    if "SUDO_UID" in os.environ and hasattr(os, "geteuid") and os.geteuid() == 0:
-        os.chown(path, int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+    owner = project_owner()
+    if owner:
+        os.chown(path, *owner)
 
 
 class SpotifyClient:
@@ -188,7 +197,7 @@ class SpotifyClient:
 
         self.token = token
 
-        # rgbmatrix drops root after startup, so the cache may not be writable by now.
+        # A token that cannot be saved is still good until the script restarts.
         try:
             if not self.token_cache.parent.exists():
                 self.token_cache.parent.mkdir(parents=True)
@@ -370,6 +379,15 @@ class MatrixDisplay:
         options.pwm_bits = args.pwm_bits
         options.limit_refresh_rate_hz = args.limit_refresh_rate_hz
         options.disable_hardware_pulsing = args.no_hardware_pulse
+
+        # The library drops root to "daemon", which cannot save refreshed Spotify tokens.
+        owner = project_owner()
+        if owner and hasattr(RGBMatrixOptions, "drop_priv_user"):
+            import grp
+            import pwd
+
+            options.drop_priv_user = pwd.getpwuid(owner[0]).pw_name
+            options.drop_priv_group = grp.getgrgid(owner[1]).gr_name
 
         self.matrix = RGBMatrix(options=options)
         self.canvas = self.matrix.CreateFrameCanvas()
