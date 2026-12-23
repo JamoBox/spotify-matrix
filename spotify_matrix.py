@@ -589,6 +589,7 @@ def run(args: argparse.Namespace) -> None:
     poll_thread.start()
 
     angle = 0.0
+    shown: tuple[Image.Image | None, float] | None = None
     last_frame = time.monotonic()
 
     try:
@@ -602,16 +603,19 @@ def run(args: argparse.Namespace) -> None:
             delta = now - last_frame
             last_frame = now
 
-            if is_playing and current_art_image is not None:
+            if is_playing and current_art_image is not None and not args.full_art:
                 angle = (angle - 360.0 * (args.rpm / 60.0) * delta) % 360.0
 
-            if current_art_image is None:
-                image = idle
-            elif args.full_art:
-                image = render_full_art(current_art_image, size)
-            else:
-                image = render_record(current_art_image, angle, size)
-            display.show(image)
+            # Redrawing an unchanged frame steals CPU from the matrix refresh thread and causes flicker.
+            if shown is None or shown[0] is not current_art_image or shown[1] != angle:
+                if current_art_image is None:
+                    image = idle
+                elif args.full_art:
+                    image = render_full_art(current_art_image, size)
+                else:
+                    image = render_record(current_art_image, angle, size)
+                display.show(image)
+                shown = (current_art_image, angle)
 
             if args.once:
                 break
