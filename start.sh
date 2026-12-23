@@ -299,6 +299,22 @@ start_display() {
   return 1
 }
 
+# A running display keeps using the old files until it restarts, for example after git pull.
+restart_if_outdated() {
+  local port running
+  service_active && port=$(page_port) || return 0
+  running=$("$PY" -c 'import json, sys, urllib.request
+print(json.load(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/api/status", timeout=20)).get("version", "old"))' "$port" 2>/dev/null) || return 0
+  [ "$running" = unknown ] || [ "$running" = "$(git log -1 --format='%cs (%h)')" ] && return 0
+  clear
+  echo "Restarting the display to use the new version. This can take up to a minute..."
+  install_service && sudo systemctl restart "$SERVICE" || { pause; return 1; }
+  for _ in $(seq 1 60); do
+    page_port >/dev/null && return 0
+    sleep 1
+  done
+}
+
 show_messages() {
   local file
   file=$(mktemp)
@@ -458,8 +474,15 @@ if ! command -v whiptail >/dev/null; then
   exit 1
 fi
 
+# Using sudo with git leaves files that neither updates nor the display can use.
+if [ -n "$(find . ! -user "$(id -un)" -print -quit 2>/dev/null)" ]; then
+  echo "Some of the program's files belong to another user. Fixing that..."
+  sudo chown -R "$(id -un):" . || exit 1
+fi
+
 trap : INT # Ctrl+C stops the current step, not this menu.
 software_ready || install_software || exit 1
 [ -f settings.conf ] || set_up
+restart_if_outdated
 menu
 clear

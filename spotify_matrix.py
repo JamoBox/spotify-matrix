@@ -147,10 +147,11 @@ def callback_code(query: str, expected_state: str | None) -> str:
 
 
 def project_owner() -> tuple[int, int] | None:
-    """When running as root, return the user and group that own this script, unless that is root."""
+    """When running as root, return the user and group that own this folder, unless that is root."""
     if os.name != "posix" or os.geteuid() != 0:
         return None
-    info = Path(__file__).resolve().stat()
+    # Not the owner of this file: "sudo git pull" gives the files it changes to root.
+    info = Path(__file__).resolve().parent.stat()
     return (info.st_uid, info.st_gid) if info.st_uid != 0 else None
 
 
