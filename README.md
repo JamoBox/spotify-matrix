@@ -92,6 +92,8 @@ sudo -E .venv/bin/python spotify_matrix.py \
 
 To fill the whole display with static album art instead of a spinning disk, add `--full-art` to the command.
 
+When the album changes, the art fades to the next cover. Choose another animation with `--transition`: `fade`, `slide`, `wipe`, `dissolve` or `none`. `--transition-seconds` sets how long it takes (1 second by default). The Spotify logo is shown when nothing is playing.
+
 For a non-Pi test that writes one PNG frame instead of using matrix hardware:
 
 ```bash

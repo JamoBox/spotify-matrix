@@ -89,7 +89,7 @@ def main():
         spotify, _ = client(cache, [limited])
         spotify.token = {"access_token": "a", "expires_at": 9e12}
         art = object()
-        state = sm.SharedPlaybackState("key", "url", art, True)
+        state = sm.SharedPlaybackState("url", art, True)
         waits = []
 
         class StopAfterOneWait(threading.Event):

@@ -12,6 +12,7 @@ MATRIX_LIB="git+https://github.com/hzeller/rpi-rgb-led-matrix@f2f26337fa80f641b5
 # Defaults, replaced by anything saved in settings.conf.
 BOARD=adafruit-hat
 STYLE=full
+TRANSITION=fade
 BRIGHTNESS=50
 SLOWDOWN=2
 grep -qsE '(Pi|Module) 4' /proc/device-tree/model && SLOWDOWN=4
@@ -21,7 +22,7 @@ grep -qsE '(Pi|Module) 4' /proc/device-tree/model && SLOWDOWN=4
 ui() { whiptail --title "Spotify Matrix" "$@" 3>&1 1>&2 2>&3; }
 say() { ui --msgbox "$1" 20 74; }
 pause() { read -rp "Press Enter to continue. " _; }
-save() { declare -p BOARD STYLE BRIGHTNESS SLOWDOWN > settings.conf; }
+save() { declare -p BOARD STYLE TRANSITION BRIGHTNESS SLOWDOWN > settings.conf; }
 
 software_ready() { "$PY" -c 'import PIL, dotenv, requests, rgbmatrix' 2>/dev/null; }
 
@@ -77,6 +78,18 @@ choose_style() {
   save
 }
 
+choose_transition() {
+  local choice
+  choice=$(ui --default-item "$TRANSITION" --notags --menu "What should happen when the album changes?" 14 74 5 \
+    fade "Fade from one cover to the next" \
+    slide "Slide the new cover in from the right" \
+    wipe "Wipe the new cover across from the left" \
+    dissolve "Dissolve into the new cover, dot by dot" \
+    none "Switch straight away") || return 1
+  TRANSITION=$choice
+  save
+}
+
 choose_brightness() {
   local choice
   choice=$(ui --default-item "$BRIGHTNESS" --notags --menu "How bright should the panel be?" 13 74 4 \
@@ -89,7 +102,7 @@ choose_brightness() {
 }
 
 matrix_args() {
-  ARGS=(--hardware-mapping "$BOARD" --gpio-slowdown "$SLOWDOWN" --brightness "$BRIGHTNESS")
+  ARGS=(--hardware-mapping "$BOARD" --gpio-slowdown "$SLOWDOWN" --brightness "$BRIGHTNESS" --transition "$TRANSITION")
   [ "$STYLE" = full ] && ARGS+=(--full-art)
   # The matrix library refuses to start if it shares its timer with the Pi's sound.
   [ -d /sys/module/snd_bcm2835 ] && ARGS+=(--no-hardware-pulse)
@@ -285,10 +298,11 @@ menu() {
     power=start power_text="Start the display" auto_text="Start automatically when the Pi turns on"
     service_on && auto_text="Stop starting automatically when the Pi turns on"
     service_active && power=stop power_text="Turn the display off"
-    choice=$(ui --cancel-button Quit --notags --menu "What would you like to do?" 17 74 8 \
+    choice=$(ui --cancel-button Quit --notags --menu "What would you like to do?" 18 74 9 \
       "$power" "$power_text" \
       auto "$auto_text" \
       style "Change how the album art looks" \
+      transition "Change the animation between albums" \
       brightness "Change the brightness" \
       spotify "Connect a Spotify account" \
       board "Change how the panel is connected" \
@@ -299,6 +313,7 @@ menu() {
       stop) clear; sudo systemctl stop "$SERVICE" ;;
       auto) toggle_autostart ;;
       style) choose_style && apply_settings ;;
+      transition) choose_transition && apply_settings ;;
       brightness) choose_brightness && apply_settings ;;
       spotify) with_service_paused connect_spotify ;;
       board) choose_board && apply_settings ;;

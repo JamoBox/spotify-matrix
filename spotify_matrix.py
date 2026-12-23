@@ -39,14 +39,12 @@ SCOPE = "user-read-currently-playing"
 
 @dataclass
 class PlaybackArt:
-    key: str
     image_url: str
     is_playing: bool
 
 
 @dataclass
 class SharedPlaybackState:
-    art_key: str | None = None
     image_url: str | None = None
     image: Image.Image | None = None
     is_playing: bool = False
@@ -460,9 +458,7 @@ def playback_art_from_response(playback: dict[str, Any] | None) -> PlaybackArt |
         return None
 
     image = max(images, key=lambda candidate: candidate.get("width") or 0)
-    item_id = item.get("id") or item.get("uri") or image["url"]
     return PlaybackArt(
-        key=str(item_id),
         image_url=image["url"],
         is_playing=bool(playback.get("is_playing")),
     )
@@ -519,13 +515,54 @@ def render_record(disc_art: Image.Image, angle: float, size: int) -> Image.Image
 
 
 def render_idle(size: int) -> Image.Image:
-    frame = Image.new("RGB", (size, size), (0, 0, 0))
+    """Draw the Spotify logo, shown at startup and when nothing is playing."""
+    # Drawn large and shrunk, so the curves stay smooth on a small panel.
+    scale = size * 8 / 30  # The logo is 24 units wide, with a 3 unit border.
+    frame = Image.new("RGB", (size * 8, size * 8), (0, 0, 0))
     draw = ImageDraw.Draw(frame)
-    margin = max(2, size // 32)
-    draw.ellipse((margin, margin, size - margin - 1, size - margin - 1), outline=(55, 55, 55), width=2)
-    center = size // 2
-    radius = max(3, size // 18)
-    draw.ellipse((center - radius, center - radius, center + radius, center + radius), fill=(18, 18, 18))
+
+    def dot(x: float, y: float, radius: float, color: tuple[int, int, int]) -> None:
+        x, y, radius = (x + 3) * scale, (y + 3) * scale, radius * scale
+        draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=color)
+
+    dot(12, 12, 12, (30, 215, 96))
+    # Each bar is a Bezier curve: four points, then half the bar's thickness.
+    for (x0, y0), (x1, y1), (x2, y2), (x3, y3), radius in (
+        ((4.83, 8.25), (8.79, 7.05), (15.51, 7.29), (19.65, 9.75), 1.1),
+        ((5.49, 12.04), (9.57, 10.83), (14.73, 11.46), (18.21, 13.59), 0.93),
+        ((5.76, 15.72), (10.14, 14.73), (13.89, 15.12), (16.86, 16.95), 0.74),
+    ):
+        for step in range(101):
+            t = step / 100
+            a, b, c, d = (1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t**2 * (1 - t), t**3
+            dot(a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3, radius, (0, 0, 0))
+    return frame.resize((size, size), Image.Resampling.LANCZOS)
+
+
+TRANSITIONS = ("none", "fade", "slide", "wipe", "dissolve")
+
+
+@lru_cache(maxsize=1)
+def dissolve_noise(size: int) -> Image.Image:
+    return Image.frombytes("L", (size, size), os.urandom(size * size))
+
+
+def render_transition(old: Image.Image, new: Image.Image, name: str, progress: float) -> Image.Image:
+    """Return the frame part-way from old to new, with progress from 0 to 1."""
+    size = old.width
+    if name == "fade":
+        return Image.blend(old, new, progress)
+    if name == "dissolve":
+        mask = dissolve_noise(size).point([255 if level < progress * 256 else 0 for level in range(256)])
+        return Image.composite(new, old, mask)
+
+    frame = old.copy()
+    offset = round(size * progress)
+    if name == "slide":
+        frame.paste(old, (-offset, 0))
+        frame.paste(new, (size - offset, 0))
+    elif name == "wipe":
+        frame.paste(new.crop((0, 0, offset, size)), (0, 0))
     return frame
 
 
@@ -569,12 +606,11 @@ def poll_spotify(
 
             if art:
                 with state_lock:
-                    needs_download = art.key != state.art_key or art.image_url != state.image_url
+                    needs_download = art.image_url != state.image_url
 
                 image = download_image(art.image_url) if needs_download else None
 
                 with state_lock:
-                    state.art_key = art.key
                     state.image_url = art.image_url
                     state.is_playing = art.is_playing
                     if image is not None:
@@ -583,7 +619,6 @@ def poll_spotify(
                 status = f"art found, is_playing={art.is_playing}"
             else:
                 with state_lock:
-                    state.art_key = None
                     state.image_url = None
                     state.image = None
                     state.is_playing = False
@@ -683,6 +718,9 @@ def run(args: argparse.Namespace) -> None:
     angle = 0.0
     shown: tuple[Image.Image | None, float] | None = None
     fitted_art: Image.Image | None = None
+    last_image: Image.Image | None = None
+    transition_from: Image.Image | None = None
+    transition_start = 0.0
     art_size = size if args.full_art else size - record_margin(size) * 2
     last_frame = time.monotonic()
 
@@ -703,16 +741,26 @@ def run(args: argparse.Namespace) -> None:
             art_changed = shown is None or shown[0] is not current_art_image
             if art_changed:
                 fitted_art = fit_art(current_art_image, art_size) if current_art_image else None
+                if args.transition != "none":
+                    transition_from = last_image
+                    transition_start = time.monotonic()
 
             # The matrix keeps showing the last frame, so only draw when something changed.
-            if art_changed or shown[1] != angle:
+            if art_changed or shown[1] != angle or transition_from is not None:
                 if fitted_art is None:
                     image = idle
                 elif args.full_art:
                     image = fitted_art
                 else:
                     image = render_record(fitted_art, angle, size)
+                if transition_from is not None:
+                    progress = (time.monotonic() - transition_start) / args.transition_seconds
+                    if progress < 1:
+                        image = render_transition(transition_from, image, args.transition, progress)
+                    else:
+                        transition_from = None
                 display.show(image)
+                last_image = image
                 shown = (current_art_image, angle)
 
             if args.once:
@@ -762,6 +810,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fps", type=positive_float, default=20.0)
     parser.add_argument("--rpm", type=positive_float, default=20.0)
     parser.add_argument("--full-art", action="store_true", help="Fill the display with static album art instead of a spinning disk.")
+    parser.add_argument("--transition", choices=TRANSITIONS, default="fade", help="Animation used when the album art changes.")
+    parser.add_argument("--transition-seconds", type=positive_float, default=1.0)
     parser.add_argument("--token-cache", type=Path, default=Path(".cache/spotify_token.json"))
     parser.add_argument("--mock-output", type=Path, help="Write the current frame PNG instead of using RGB matrix hardware.")
     parser.add_argument("--preview-frames", type=Path, help="Render sample spinning-album-art disk frames and exit.")
