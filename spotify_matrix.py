@@ -7,6 +7,8 @@ from io import BytesIO
 import json
 import os
 import secrets
+import select
+import sys
 import threading
 import time
 import urllib.parse
@@ -230,8 +232,8 @@ class SpotifyClient:
         )
         auth_url = f"{AUTH_URL}?{query}"
 
-        print("Authorize Spotify in your browser:")
-        print(auth_url)
+        print("Open this address in a browser on any device and log in to Spotify:\n")
+        print(auth_url, flush=True)
         if self.open_browser:
             webbrowser.open(auth_url)
 
@@ -298,32 +300,16 @@ class LocalCallbackServer:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
-                params = urllib.parse.parse_qs(parsed.query)
-
                 if parsed.path != parent.path:
                     self.send_response(404)
                     self.end_headers()
                     self.wfile.write(b"Wrong callback path.")
                     return
 
-                returned_state = params.get("state", [""])[0]
-                if returned_state != parent.expected_state:
-                    self.send_response(400)
-                    self.end_headers()
-                    self.wfile.write(b"State mismatch.")
-                    return
-
-                if "error" in params:
-                    parent.error = params["error"][0]
-                    self.send_response(400)
-                    self.end_headers()
-                    self.wfile.write(b"Spotify authorization failed.")
-                    return
-
-                parent.code = params.get("code", [None])[0]
-                self.send_response(200)
+                status, message = parent.accept(parsed.query)
+                self.send_response(status)
                 self.end_headers()
-                self.wfile.write(b"Spotify authorization complete. You can close this tab.")
+                self.wfile.write(message.encode("utf-8"))
 
             def log_message(self, format: str, *args: Any) -> None:
                 return
@@ -331,13 +317,45 @@ class LocalCallbackServer:
         # Threaded so an idle browser connection cannot block the callback or the timeout.
         self.server = ThreadingHTTPServer((host, port), Handler)
 
+    def accept(self, query: str) -> tuple[int, str]:
+        params = urllib.parse.parse_qs(query)
+        if params.get("state", [""])[0] != self.expected_state:
+            return 400, "This is not from the current login attempt."
+        if "error" in params:
+            self.error = params["error"][0]
+            return 400, "Spotify authorization failed."
+        if "code" not in params:
+            return 400, "The login code is missing."
+        self.code = params["code"][0]
+        return 200, "Spotify authorization complete. You can close this tab."
+
+    def _check_pasted_address(self) -> None:
+        if not select.select([sys.stdin], [], [], 0.1)[0]:
+            return
+        pasted = os.read(sys.stdin.fileno(), 4096).decode("utf-8", errors="replace").strip()
+        if pasted:
+            status, message = self.accept(urllib.parse.urlparse(pasted).query)
+            if status != 200:
+                print(f"{message} Copy the whole address, starting with http://127.0.0.1", flush=True)
+
     def wait_for_code(self, timeout: float) -> str:
         deadline = time.monotonic() + timeout
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
+        # On a headless Pi the browser is on another device and cannot reach this server.
+        can_paste = os.name == "posix" and sys.stdin.isatty()
+        if can_paste:
+            print(
+                "\nIf the browser then says it can't open the page, that's fine. Copy the whole\n"
+                "address from the browser's address bar, paste it here and press Enter.\n",
+                flush=True,
+            )
         try:
             while not self.code and not self.error and time.monotonic() < deadline:
-                time.sleep(0.1)
+                if can_paste:
+                    self._check_pasted_address()
+                else:
+                    time.sleep(0.1)
         finally:
             self.server.shutdown()
             self.server.server_close()
@@ -722,7 +740,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Avoid Pi onboard sound conflict at the cost of more possible flicker.",
     )
-    parser.add_argument("--poll-seconds", type=positive_float, default=2.0)
+    parser.add_argument("--poll-seconds", type=positive_float, default=5.0)
     parser.add_argument("--fps", type=positive_float, default=20.0)
     parser.add_argument("--rpm", type=positive_float, default=20.0)
     parser.add_argument("--full-art", action="store_true", help="Fill the display with static album art instead of a spinning disk.")
@@ -738,4 +756,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 if __name__ == "__main__":
-    run(build_parser().parse_args())
+    try:
+        run(build_parser().parse_args())
+    except KeyboardInterrupt:
+        raise SystemExit(130)

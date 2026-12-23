@@ -1,4 +1,5 @@
 .env
+settings.conf
 .cache/
 .DS_Store
 __pycache__/

@@ -115,6 +115,13 @@ def main():
     waiter.join(5)
     assert result == ["real"]
 
+    # A pasted address needs the right state and a code.
+    server = sm.LocalCallbackServer("127.0.0.1", 0, "/callback", "good")
+    for query, status in (("", 400), ("state=bad&code=x", 400), ("state=good", 400), ("state=good&code=x", 200)):
+        assert server.accept(query)[0] == status
+        assert (server.code == "x") == (status == 200)
+    server.server.server_close()
+
     # The login gives up after the timeout, even with an idle connection open.
     server = sm.LocalCallbackServer("127.0.0.1", 0, "/callback", "good")
     started = time.monotonic()

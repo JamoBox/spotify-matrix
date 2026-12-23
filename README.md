@@ -4,8 +4,31 @@ Shows the current Spotify album art on a 64x64 RGB matrix as a circular record. 
 
 This uses Spotify's Web API `currently-playing` endpoint, not the browser-only Web Playback SDK. The first run opens Spotify OAuth, then the script stores a refresh token in `.cache/spotify_token.json`.
 
+## Quick start
+
+You need:
+
+- A Raspberry Pi running Raspberry Pi OS Bookworm or newer, on your network.
+- A 64x64 RGB LED matrix with its own 5V power supply, connected through an Adafruit RGB Matrix HAT or Bonnet.
+- A Spotify Premium account.
+
+In a terminal on the Pi:
+
+```bash
+sudo apt install -y git
+git clone https://github.com/JamoBox/spotify-matrix.git
+cd spotify-matrix
+./start.sh
+```
+
+A menu installs what is missing, tests the panel, connects your Spotify account and starts the display. Run `./start.sh` again whenever you want to start it or change something. Press Ctrl+C to stop the display and return to the menu.
+
+Everything below is optional, for doing the same steps by hand.
+
 ## Files
 
+- `start.sh` - setup menu and launcher.
+- `settings.conf` - choices made in the menu, ignored by Git.
 - `spotify_matrix.py` - Pi runtime script.
 - `.env` - local Spotify credentials, ignored by Git.
 - `.env.example` - template for recreating local config.
@@ -33,13 +56,7 @@ In the Spotify developer dashboard, make sure this redirect URI is allowlisted e
 http://127.0.0.1:8888/callback
 ```
 
-For a headless Pi, forward the callback port from your computer:
-
-```bash
-ssh -L 8888:127.0.0.1:8888 pi@raspberrypi.local
-```
-
-Then run the script on the Pi and open the printed authorization URL in your local browser. The login prompt gives up after 5 minutes; change that with `--auth-timeout-seconds`.
+Run the script and open the printed address in a browser on any device. On a headless Pi, the browser will then fail to open a `127.0.0.1` page: copy that whole address from the address bar and paste it into the Pi's terminal. The login prompt gives up after 5 minutes; change that with `--auth-timeout-seconds`.
 
 The token cache is readable only by you. If it is ever corrupt, it is moved to `spotify_token.json.corrupt` and you are asked to log in again.
 
