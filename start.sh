@@ -5,6 +5,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 
 PY=.venv/bin/python
 TOKEN=.cache/spotify_token.json
+SERVICE=spotify-matrix
+UNIT=/etc/systemd/system/$SERVICE.service
 MATRIX_LIB="git+https://github.com/hzeller/rpi-rgb-led-matrix@f2f26337fa80f641b56e536b5e73d148062427a4"
 
 # Defaults, replaced by anything saved in settings.conf.
@@ -92,6 +94,77 @@ matrix_args() {
   # The matrix library refuses to start if it shares its timer with the Pi's sound.
   [ -d /sys/module/snd_bcm2835 ] && ARGS+=(--no-hardware-pulse)
   return 0
+}
+
+service_on() { systemctl is-enabled --quiet "$SERVICE" 2>/dev/null; }
+service_active() { systemctl is-active --quiet "$SERVICE" 2>/dev/null; }
+
+# Two programs cannot share the panel, so pause the background display while a step runs.
+with_service_paused() {
+  local was_active=0 result
+  if service_active; then
+    was_active=1
+    clear
+    sudo systemctl stop "$SERVICE"
+  fi
+  "$@"
+  result=$?
+  if [ "$was_active" = 1 ]; then
+    clear
+    sudo systemctl start "$SERVICE"
+  fi
+  return "$result"
+}
+
+apply_settings() {
+  service_active || return 0
+  clear
+  sudo systemctl restart "$SERVICE"
+}
+
+enable_autostart() {
+  [ -f "$TOKEN" ] || connect_spotify || return 1
+  clear
+  echo "Setting up automatic start..."
+  if sudo tee "$UNIT" >/dev/null <<UNIT_FILE && sudo systemctl daemon-reload && sudo systemctl enable "$SERVICE" && sudo systemctl restart "$SERVICE"; then
+[Unit]
+Description=Spotify Matrix
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/bin/bash "$PWD/start.sh" --run
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target
+UNIT_FILE
+    sleep 4
+    if service_active; then
+      say "Done. The display is on now, and will start by itself whenever the Pi turns on.
+
+You can close this window."
+      return 0
+    fi
+  fi
+  echo
+  echo "Automatic start is not working. The latest messages are:"
+  journalctl -u "$SERVICE" -n 15 --no-pager
+  pause
+  return 1
+}
+
+toggle_autostart() {
+  if ! service_on; then
+    enable_autostart
+  elif ui --yesno "Stop starting the display when the Pi turns on?
+
+This also turns the display off now." 10 74; then
+    clear
+    sudo systemctl disable --now "$SERVICE"
+  fi
 }
 
 test_panel() {
@@ -192,6 +265,11 @@ connect_spotify() {
 
 start_display() {
   [ -f "$TOKEN" ] || connect_spotify || return 1
+  if service_on; then
+    clear
+    sudo systemctl start "$SERVICE" && say "The display is on. You can close this window."
+    return
+  fi
   clear
   echo "Play something on Spotify and it will appear on the panel."
   echo "Press Ctrl+C to stop and go back to the menu."
@@ -202,10 +280,14 @@ start_display() {
 }
 
 menu() {
-  local choice
+  local choice power power_text auto_text
   while true; do
-    choice=$(ui --cancel-button Quit --notags --menu "What would you like to do?" 16 74 7 \
-      start "Start the display" \
+    power=start power_text="Start the display" auto_text="Start automatically when the Pi turns on"
+    service_on && auto_text="Stop starting automatically when the Pi turns on"
+    service_active && power=stop power_text="Turn the display off"
+    choice=$(ui --cancel-button Quit --notags --menu "What would you like to do?" 17 74 8 \
+      "$power" "$power_text" \
+      auto "$auto_text" \
       style "Change how the album art looks" \
       brightness "Change the brightness" \
       spotify "Connect a Spotify account" \
@@ -214,15 +296,23 @@ menu() {
       quit "Quit") || return 0
     case $choice in
       start) start_display ;;
-      style) choose_style ;;
-      brightness) choose_brightness ;;
-      spotify) connect_spotify ;;
-      board) choose_board ;;
-      test) test_panel ;;
+      stop) clear; sudo systemctl stop "$SERVICE" ;;
+      auto) toggle_autostart ;;
+      style) choose_style && apply_settings ;;
+      brightness) choose_brightness && apply_settings ;;
+      spotify) with_service_paused connect_spotify ;;
+      board) choose_board && apply_settings ;;
+      test) with_service_paused test_panel ;;
       quit) return 0 ;;
     esac
   done
 }
+
+# Used by the boot service, which already runs as root.
+if [ "${1:-}" = --run ]; then
+  matrix_args
+  exec "$PY" spotify_matrix.py --no-browser "${ARGS[@]}"
+fi
 
 if [ "$(id -u)" = 0 ]; then
   echo "Please run this without sudo: ./start.sh"
@@ -237,7 +327,19 @@ fi
 trap : INT # Ctrl+C stops the display, not this menu.
 software_ready || install_software || exit 1
 if [ ! -f settings.conf ]; then
-  choose_board && test_panel && start_display
+  if choose_board && with_service_paused test_panel && { [ -f "$TOKEN" ] || connect_spotify; } && ! service_on; then
+    if ui --yesno "Should the display start by itself whenever the Pi turns on?" 9 74; then
+      enable_autostart
+    else
+      start_display
+    fi
+  fi
+fi
+if service_on && ! grep -qs 'start.sh" --run' "$UNIT" &&
+  ui --yesno "The display already starts automatically, but with its own fixed settings.
+
+Switch it to use the settings from this menu?" 11 74; then
+  enable_autostart
 fi
 menu
 clear
